@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lto_catalog::{Catalog, Condition, Tape};
+use lto_catalog::{Catalog, Condition, Protection, Tape};
 use lto_scsi::library::{Lease, LoadError};
 use lto_scsi::log;
 use lto_scsi::site::{Devices, Places, Site};
@@ -56,6 +56,10 @@ pub enum Answer {
     Skip,
     /// Stop the job.
     Cancel,
+    /// Scan the libraries' barcodes again and look at every tape in them
+    /// (a magazine of fresh tapes put in): an answer to [`Ui::new_tape`];
+    /// elsewhere taken as [`Answer::Retry`].
+    Rescan,
 }
 
 /// What a job is doing now, for the person to follow it (the program's
@@ -85,6 +89,9 @@ pub enum Step<'a> {
     Backup { tape: &'a str, files: (u64, u64), bytes: (u64, u64), speed: Option<u64> },
     /// Waiting for a new tape for a backup to show up in a mail slot.
     NewTape,
+    /// Scanning the libraries' barcodes again (the person asked, after
+    /// changing magazines).
+    Rescanning,
     /// Checking this tape: (done, of) files and bytes read, and the average
     /// speed of reading its data so far, bytes a second (loading the tape
     /// not counted; None before any data was read).
@@ -165,9 +172,10 @@ pub trait Ui {
     /// several tapes).
     fn missing_tape(&self, barcode: &str, tape: Option<&Tape>, skip: bool, places: &Places) -> Answer;
     /// A backup's tapes are full and `left` bytes are still to go: ask for
-    /// a new tape (Retry: it was put in; anything else stops the backup).
-    /// `problem` says why the last one put in wasn't taken. The default
-    /// stops.
+    /// a new tape (Retry: it was put in; Rescan: the libraries' tapes were
+    /// changed, scan them again and use the fresh ones; anything else stops
+    /// the backup). `problem` says why the last one put in wasn't taken.
+    /// The default stops.
     fn new_tape(&self, left: u64, places: &Places, problem: Option<NewTapeProblem>) -> Answer {
         let _ = (left, places, problem);
         Answer::Cancel
@@ -178,6 +186,14 @@ pub trait Ui {
     fn confirm_format(&self, barcode: &str) -> Answer {
         let _ = barcode;
         Answer::Cancel
+    }
+    /// A backup's tapes are full, and `tape` holds files but may be
+    /// overwritten (its settings let it be, and its retention has run out):
+    /// Retry erases it and uses it, Skip passes it over, Cancel stops the
+    /// backup. The default passes it over: nothing is erased unasked.
+    fn confirm_overwrite(&self, tape: &Tape) -> Answer {
+        let _ = tape;
+        Answer::Skip
     }
     /// A tape's label or index couldn't be read in one partition; the job
     /// goes on with the other partition's, read-only, once this returns
@@ -194,6 +210,16 @@ pub trait Ui {
         let _ = (barcode, drive, why);
         false
     }
+    /// The cartridge loaded as `tape` doesn't hold the volume the catalog
+    /// has for it (`found`: none at all, or another one, maybe one the
+    /// catalog has under another barcode): it was erased or formatted again.
+    /// True clears the catalog's listing and settings of the tape (and of
+    /// that other barcode), as if it were imported for the first time; the
+    /// volume on it, if any, is then read in. The default keeps them.
+    fn confirm_start_over(&self, tape: &Tape, found: &OnTape) -> bool {
+        let _ = (tape, found);
+        false
+    }
     /// An archive's files are on the tapes: `files` (`bytes`) to delete
     /// from disk (read back the same, when they were checked; `not_same`
     /// weren't). True deletes them. The default keeps them.
@@ -208,6 +234,59 @@ pub trait Ui {
         let _ = (barcode, error, left);
         Answer::Cancel
     }
+}
+
+/// The xattr of a volume's root folder that carries the tape's protection.
+const PROTECTION_XATTR: &str = "ltocatalog.protection";
+
+/// A tape's protection as written onto it with each index
+/// (`overwritable=0;retention=30;set=<seconds>`): the catalog's settings
+/// when the index was written, and when they were last set there. Format
+/// takes the stricter of the tape's and the catalog's, unless the
+/// catalog's were set later than the tape's (a deliberate change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TapeProtection {
+    overwritable: bool,
+    retention_days: u32,
+    /// When they were set (seconds; 0: never).
+    set: i64,
+}
+
+impl TapeProtection {
+    fn text(&self) -> String {
+        format!("overwritable={};retention={};set={}", self.overwritable as u8, self.retention_days, self.set)
+    }
+
+    /// From an index; `None` when it has none (written by other software,
+    /// or before 0.5.2). One that can't be read is taken as strict as can be.
+    fn of(index: &Index) -> Option<TapeProtection> {
+        let x = index.root.xattrs.iter().find(|x| x.key == PROTECTION_XATTR)?;
+        let mut p = TapeProtection { overwritable: false, retention_days: lto_catalog::MAX_RETENTION_DAYS, set: i64::MAX };
+        let mut parsed = (None, None, None);
+        for part in x.value.split(';') {
+            match part.split_once('=') {
+                Some(("overwritable", v)) => parsed.0 = v.parse::<u8>().ok().map(|v| v == 1),
+                Some(("retention", v)) => parsed.1 = v.parse::<u32>().ok(),
+                Some(("set", v)) => parsed.2 = v.parse::<i64>().ok(),
+                _ => {}
+            }
+        }
+        if let (Some(o), Some(r), Some(s)) = parsed {
+            p = TapeProtection { overwritable: o, retention_days: r.min(lto_catalog::MAX_RETENTION_DAYS), set: s };
+        }
+        Some(p)
+    }
+}
+
+/// What a cartridge holds instead of the volume the catalog has for its
+/// barcode ([`Ui::confirm_start_over`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnTape {
+    /// No LTFS volume (blank, erased, or another format).
+    Nothing,
+    /// Another LTFS volume; `belongs_to`: the barcode the catalog has it
+    /// under.
+    Volume { uuid: String, belongs_to: Option<String> },
 }
 
 /// A Ui that asks nothing: missing tapes stop the job.
@@ -230,6 +309,12 @@ pub enum Error {
     NotInCatalog(String),
     /// The tape holds no LTFS volume.
     NotLtfs(String),
+    /// The tape's settings say it takes no new files: nothing is written
+    /// onto it (nor deleted or renamed on it).
+    NotAppendable(String),
+    /// The tape holds files that may not be erased: it isn't overwritable,
+    /// or its retention hasn't run out. Its settings have to change first.
+    Protected { barcode: String, why: Protection },
     /// The catalog's contents of the tape were older than the tape's; they
     /// have been updated, and the change was not made.
     StaleCatalog(String),
@@ -267,6 +352,13 @@ impl std::fmt::Display for Error {
             Error::NotInLibrary(b) => write!(f, "tape {b} is in no library or tape drive"),
             Error::NotInCatalog(b) => write!(f, "tape {b} is not in the catalog; import it first"),
             Error::NotLtfs(b) => write!(f, "tape {b} isn't formatted for LTFS"),
+            Error::NotAppendable(b) => write!(f, "tape {b} is set not to take new files (it isn't appendable): nothing was written onto it. Make it appendable to write onto it: Tape settings in the plugin, or ltocat tape {b} --appendable yes"),
+            Error::Protected { barcode, why: Protection::NotOverwritable } => {
+                write!(f, "tape {barcode} holds files and isn't overwritable: it wasn't erased. Make it overwritable first: Tape settings in the plugin, or ltocat tape {barcode} --overwritable yes")
+            }
+            Error::Protected { barcode, why: Protection::Retained(until) } => {
+                write!(f, "tape {barcode} holds files kept until {} (its retention): it wasn't erased. Shorten its retention first: Tape settings in the plugin, or ltocat tape {barcode} --retention <days>", &until.format()[..10])
+            }
             Error::StaleCatalog(b) => write!(f, "the catalog of tape {b} was out of date; it has been updated from the tape, check the files and try again"),
             Error::Missing(p) => write!(f, "not on the tape: {}", p.join(", ")),
             Error::Skipped(b) => write!(f, "tapes skipped: {}", b.join(", ")),
@@ -348,6 +440,9 @@ pub struct Archive {
     /// Bytes a copy onto a tape reads from disk ahead of the tape
     /// ([`Archive::set_read_ahead`]; 0: none).
     read_ahead: std::sync::atomic::AtomicU64,
+    /// The libraries scanned every slot's barcode since this was opened
+    /// ([`Archive::rescanned`]).
+    rescanned: std::sync::atomic::AtomicBool,
 }
 
 /// How long to wait for a library to read what was put into its mail slot
@@ -430,7 +525,23 @@ impl Archive {
             creator: creator.to_owned(),
             notices: Mutex::new(Vec::new()),
             read_ahead: std::sync::atomic::AtomicU64::new(0),
+            rescanned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether the libraries scanned every slot's barcode (INITIALIZE
+    /// ELEMENT STATUS) since this was opened: where the tapes are is then
+    /// what the libraries read, not what they kept.
+    pub fn rescanned(&self) -> bool {
+        self.rescanned.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the catalog is sure about the tape: the libraries were
+    /// rescanned, the tape is in one of them (or a drive), and a load showed
+    /// the cartridge to hold what the catalog has for it, without it leaving
+    /// the libraries since ([`Tape::confirmed`]).
+    pub fn sure_of(&self, t: &Tape) -> bool {
+        self.rescanned() && t.in_library() && t.confirmed.is_some()
     }
 
     /// How many bytes a copy onto a tape ([`Archive::write`]) reads from
@@ -495,6 +606,9 @@ impl Archive {
     pub fn inventory(&self, rescan: bool) -> Result<Arc<Site>> {
         let site = self.site()?;
         site.refresh(rescan, &|d| self.identify(d, None))?;
+        if rescan {
+            self.rescanned.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.record_locations(&site)?;
         Ok(site)
     }
@@ -605,7 +719,7 @@ impl Archive {
                     let answer = ui.missing_tape(barcode, tape.as_ref(), skip, &places);
                     log!("acquire {barcode}: asked for it, answer {answer:?}");
                     match answer {
-                        Answer::Retry => {
+                        Answer::Retry | Answer::Rescan => {
                             // pressed before the library read its mail slot: wait for that
                             waited = true;
                             self.settle(site, barcode, &identify, ui, RETRY_WAIT)?;
@@ -670,7 +784,10 @@ impl Archive {
             lto_scsi::log::or_unknown(remaining.map(lto_scsi::log::bytes)),
             lto_scsi::log::or_unknown(capacity.map(lto_scsi::log::bytes))
         );
-        self.catalog.lock().unwrap().import(&v.barcode, &v.index, capacity, remaining, wp)?;
+        let mut cat = self.catalog.lock().unwrap();
+        cat.import(&v.barcode, &v.index, capacity, remaining, wp)?;
+        // read from both partitions as written: the catalog is the tape's
+        cat.set_confirmed(&v.barcode, v.damage.is_empty())?;
         Ok(())
     }
 
@@ -694,17 +811,23 @@ impl Archive {
             ),
             None => log!("catalog {}: not in the catalog; the tape holds {} generation {}", v.barcode, v.index.volume_uuid, v.index.generation),
         }
-        // another volume than the catalog's for this barcode: the wrong
-        // cartridge in the drive, never recorded under this barcode
-        if let Some(t) = known.as_ref().filter(|t| !t.uuid.is_empty() && t.uuid != v.index.volume_uuid) {
-            let belongs_to = self.catalog.lock().unwrap().tape_by_uuid(&v.index.volume_uuid).ok().flatten().map(|o| o.barcode);
+        // another volume than the catalog's for this barcode, or a volume
+        // the catalog has under another barcode: never recorded under this one
+        let owner = self.catalog.lock().unwrap().tape_by_uuid(&v.index.volume_uuid)?.map(|o| o.barcode).filter(|o| !o.eq_ignore_ascii_case(&v.barcode));
+        let catalogs = known.as_ref().map(|t| t.uuid.clone()).unwrap_or_default();
+        if (!catalogs.is_empty() && catalogs != v.index.volume_uuid) || owner.is_some() {
+            let belongs_to = owner;
             log!(
                 "catalog {}: ANOTHER VOLUME in the drive ({} belongs to {}): stopped",
                 v.barcode,
                 v.index.volume_uuid,
                 belongs_to.as_deref().unwrap_or("no tape in the catalog")
             );
-            return Err(Error::OtherVolume { barcode: v.barcode.clone(), catalog: t.uuid.clone(), tape: v.index.volume_uuid.clone(), belongs_to });
+            self.catalog.lock().unwrap().set_confirmed(&v.barcode, false)?;
+            return Err(Error::OtherVolume { barcode: v.barcode.clone(), catalog: catalogs, tape: v.index.volume_uuid.clone(), belongs_to });
+        }
+        if current {
+            self.catalog.lock().unwrap().set_confirmed(&v.barcode, v.damage.is_empty())?;
         }
         if !current {
             // one partition's index couldn't be read and the other's is
@@ -726,13 +849,13 @@ impl Archive {
         let mut lease = self.acquire(&site, barcode, ui, false, false)?.expect("no skip");
         let drive = lease.drive();
         if ltfs::probe(drive)?.is_none() {
-            // the catalog has a volume for this barcode: the cartridge in
-            // the drive may not be that tape; its listing isn't thrown away
-            if let Err(e) = self.same_identity(barcode, None) {
+            let wp = drive.write_protected().unwrap_or(false);
+            // the catalog has a volume for this barcode: its listing is
+            // thrown away only when the person says so
+            if let Err(e) = self.volume_gone(barcode, Some(wp), ui) {
                 drop(lease);
                 return Err(e);
             }
-            let wp = drive.write_protected().unwrap_or(false);
             self.catalog.lock().unwrap().mark_not_ltfs(barcode, wp)?;
             return Ok(None);
         }
@@ -747,6 +870,61 @@ impl Archive {
         });
         self.after_use(&mut lease, barcode, r.as_ref().err());
         r
+    }
+
+    /// The cartridge loaded as `barcode` holds no LTFS volume. When the
+    /// catalog has one for it, the person is asked whether the tape was
+    /// erased or formatted by something else: yes clears the catalog's
+    /// listing and settings of it (as for a tape never imported); no leaves
+    /// them and refuses (the cartridge may not be that tape).
+    fn volume_gone(&self, barcode: &str, write_protected: Option<bool>, ui: &dyn Ui) -> Result<()> {
+        let known = self.catalog.lock().unwrap().tape(barcode)?.filter(|t| !t.uuid.is_empty());
+        let Some(t) = known else { return Ok(()) };
+        if !ui.confirm_start_over(&t, &OnTape::Nothing) {
+            self.catalog.lock().unwrap().set_confirmed(barcode, false)?;
+            return self.same_identity(barcode, None);
+        }
+        log!("catalog {barcode}: STARTED OVER: the tape holds no LTFS volume; the listing of volume {} ({} files, generation {}) and the tape's settings were cleared", t.uuid, t.files, t.generation);
+        self.catalog.lock().unwrap().start_over(barcode, write_protected)?;
+        Ok(())
+    }
+
+    /// The cartridge loaded as `barcode` holds the LTFS volume `uuid`, but
+    /// the catalog has another one for the barcode, or has `uuid` under
+    /// another barcode (formatted again; or, before 0.3.5, formatted in the
+    /// wrong drive). The person is asked: yes clears the catalog's listing
+    /// and settings of the barcode and of the other one, so the volume is
+    /// recorded as it is on the tape; no leaves them (and the job then
+    /// refuses the tape).
+    fn volume_moved(&self, barcode: &str, uuid: &str, ui: &dyn Ui) -> Result<()> {
+        let (known, owner) = {
+            let cat = self.catalog.lock().unwrap();
+            (cat.tape(barcode)?, cat.tape_by_uuid(uuid)?.filter(|o| !o.barcode.eq_ignore_ascii_case(barcode)))
+        };
+        let differs = known.as_ref().is_some_and(|t| !t.uuid.is_empty() && t.uuid != uuid);
+        if !differs && owner.is_none() {
+            return Ok(());
+        }
+        let t = known.unwrap_or_else(|| Tape { barcode: barcode.to_owned(), ..Tape::default() });
+        let found = OnTape::Volume { uuid: uuid.to_owned(), belongs_to: owner.as_ref().map(|o| o.barcode.clone()) };
+        if !ui.confirm_start_over(&t, &found) {
+            self.catalog.lock().unwrap().set_confirmed(barcode, false)?;
+            log!("catalog {barcode}: kept as it is; the tape holding the volume {uuid} is refused");
+            return Err(Error::OtherVolume { barcode: barcode.to_owned(), catalog: t.uuid.clone(), tape: uuid.to_owned(), belongs_to: owner.map(|o| o.barcode) });
+        }
+        let mut cat = self.catalog.lock().unwrap();
+        log!(
+            "catalog {barcode}: STARTED OVER: the tape holds the volume {uuid}; the listing of volume {} ({} files, generation {}) and the tape's settings were cleared",
+            if t.uuid.is_empty() { "(none)" } else { t.uuid.as_str() },
+            t.files,
+            t.generation
+        );
+        cat.start_over(barcode, None)?;
+        if let Some(o) = owner {
+            log!("catalog {}: STARTED OVER: its volume {uuid} ({} files, generation {}) is on the tape {barcode}; its listing and settings were cleared", o.barcode, o.files, o.generation);
+            cat.start_over(&o.barcode, None)?;
+        }
+        Ok(())
     }
 
     /// Whether the cartridge mounted as `barcode`, holding the LTFS volume
@@ -794,9 +972,16 @@ impl Archive {
     /// the catalog notes it.
     fn mount<'d>(&self, drive: &'d mut TapeDrive, barcode: &str, ui: &dyn Ui) -> Result<Volume<'d>> {
         let mut v = match Volume::mount(drive, barcode, &self.creator) {
-            Err(ltfs::Error::NotLtfs(_)) => return Err(Error::NotLtfs(barcode.to_owned())),
+            Err(ltfs::Error::NotLtfs(_)) => {
+                self.volume_gone(barcode, None, ui)?;
+                // no volume, as the catalog now has it
+                self.catalog.lock().unwrap().set_confirmed(barcode, true)?;
+                return Err(Error::NotLtfs(barcode.to_owned()));
+            }
             r => r?,
         };
+        // another volume than the catalog's: cleared only when the person says so
+        self.volume_moved(barcode, &v.index.volume_uuid, ui)?;
         // the catalog recorded a newer generation of this volume than the
         // tape gives: its newest index is gone from the tape (both copies).
         // Nothing explains that, so the tape is taken as damaged: read-only,
@@ -883,11 +1068,78 @@ impl Archive {
 
     /// Mount `barcode`'s volume (asking for the tape if needed) and run `f`.
     fn with_volume<R>(&self, barcode: &str, ui: &dyn Ui, f: impl FnOnce(&mut Volume) -> Result<R>) -> Result<R> {
+        Ok(self.with_volume_or_skip(barcode, ui, false, f)?.expect("no skip"))
+    }
+
+    /// [`Self::with_volume`]; with `skip`, the person asked for the tape
+    /// may skip it instead: `None`.
+    fn with_volume_or_skip<R>(&self, barcode: &str, ui: &dyn Ui, skip: bool, f: impl FnOnce(&mut Volume) -> Result<R>) -> Result<Option<R>> {
         let site = self.site()?;
-        let mut lease = self.acquire(&site, barcode, ui, false, false)?.expect("no skip");
+        let Some(mut lease) = self.acquire(&site, barcode, ui, skip, false)? else {
+            return Ok(None);
+        };
         let r = self.mount(lease.drive(), barcode, ui).and_then(|mut v| f(&mut v));
         self.after_use(&mut lease, barcode, r.as_ref().err());
-        r
+        r.map(Some)
+    }
+
+    /// Scan the libraries' barcodes again (a magazine changed) and record
+    /// where every tape is; a library still busy taking in what was done to
+    /// it is waited for, up to [`SETTLE_LIMIT`].
+    pub fn rescan(&self, ui: &dyn Ui) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            ui.step(Step::Rescanning);
+            match self.inventory(true) {
+                Ok(_) => return Ok(()),
+                Err(Error::Library(e)) if e.sense().is_some_and(|s| s.key == lto_scsi::sense::key::NOT_READY) && start.elapsed() < SETTLE_LIMIT => {
+                    log!("rescan: a library isn't ready yet ({e}): waiting");
+                }
+                Err(e) => return Err(e),
+            }
+            let pause = Instant::now();
+            while pause.elapsed() < SETTLE_PAUSE {
+                if ui.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Whether the tape's settings let new files be written onto it (a tape
+    /// the catalog doesn't know does).
+    fn may_append(&self, barcode: &str) -> Result<()> {
+        match self.catalog.lock().unwrap().tape(barcode)? {
+            Some(t) if !t.appendable => {
+                log!("{barcode}: REFUSED: it isn't appendable (its settings)");
+                Err(Error::NotAppendable(t.barcode))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether files may be taken out of the tape's index (deleted, or
+    /// replaced) now: not while its retention runs.
+    fn may_remove(&self, barcode: &str) -> Result<()> {
+        if let Some(t) = self.catalog.lock().unwrap().tape(barcode)? {
+            if let Err(why) = t.may_remove(Time::now()) {
+                log!("{barcode}: REFUSED to delete or replace files: {why:?} (its retention)");
+                return Err(Error::Protected { barcode: t.barcode, why });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the tape's settings let what it holds be erased now.
+    fn may_erase(&self, barcode: &str) -> Result<()> {
+        if let Some(t) = self.catalog.lock().unwrap().tape(barcode)? {
+            if let Err(why) = t.may_overwrite(Time::now()) {
+                log!("{barcode}: REFUSED to erase: {} files on it, {why:?} (its settings)", t.files);
+                return Err(Error::Protected { barcode: t.barcode, why });
+            }
+        }
+        Ok(())
     }
 
     /// Read `items` (paths starting with the barcode; a folder with
@@ -1025,8 +1277,19 @@ impl Archive {
             if report.bad.is_empty() && report.checksum_bad.is_empty() && report.error.is_none() && !report.damaged_index && tape_flags.is_empty() {
                 log!("verify {barcode}: all {} files read, nothing wrong", report.files);
                 cat.clear_condition(&barcode)?;
-            } else if !report.bad.is_empty() {
-                cat.add_condition(&barcode, &[Condition::Read, Condition::Unreadable(report.bad.len() as u64)])?;
+            } else {
+                // what was found wrong stays noted (and keeps the tape out
+                // of a backup's pool) until a check finds nothing
+                let mut found = Vec::new();
+                if !report.bad.is_empty() {
+                    found.extend([Condition::Read, Condition::Unreadable(report.bad.len() as u64)]);
+                }
+                if !report.checksum_bad.is_empty() {
+                    found.push(Condition::Mismatch(report.checksum_bad.len() as u64));
+                }
+                if !found.is_empty() {
+                    cat.add_condition(&barcode, &found)?;
+                }
             }
             drop(cat);
             log!(
@@ -1124,6 +1387,7 @@ impl Archive {
     /// Check that a change can be made to the tape's volume: writable, and
     /// the catalog current (else it is updated and the change refused).
     fn ready_to_change(&self, v: &mut Volume) -> Result<()> {
+        self.may_append(&v.barcode)?;
         if let Err(e) = v.writable() {
             log!("{}: can't be changed: {e}", v.barcode);
             return Err(e.into());
@@ -1136,13 +1400,27 @@ impl Archive {
 
     /// Write the volume's index and put it into the catalog.
     fn commit(&self, v: &mut Volume) -> Result<()> {
+        self.stamp(v)?;
         v.commit()?;
         self.record(v)
+    }
+
+    /// Put the tape's protection (its settings as the catalog has them now,
+    /// and when they were set) into the index about to be written, so the
+    /// tape carries it ([`TapeProtection`]).
+    fn stamp(&self, v: &mut Volume) -> Result<()> {
+        let Some(t) = self.catalog.lock().unwrap().tape(&v.barcode)? else { return Ok(()) };
+        let p = TapeProtection { overwritable: t.overwritable, retention_days: t.retention_days, set: t.policy_set.map_or(0, |s| s.secs) };
+        let xattrs = &mut v.index.root.xattrs;
+        xattrs.retain(|x| x.key != PROTECTION_XATTR);
+        xattrs.push(ltfs::index::Xattr { key: PROTECTION_XATTR.into(), value: p.text(), base64: false });
+        Ok(())
     }
 
     /// Write the volume's index to the data partition only (see
     /// [`Volume::sync`]) and put it into the catalog.
     fn sync_index(&self, v: &mut Volume) -> Result<()> {
+        self.stamp(v)?;
         v.sync()?;
         self.record(v)
     }
@@ -1161,6 +1439,7 @@ impl Archive {
             expand(disk, dest, &mut plan)?;
         }
         let total: u64 = plan.iter().filter(|(_, _, d)| !d).map(|(p, _, _)| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+        self.may_append(barcode)?;
         let known = self.catalog.lock().unwrap().tape(barcode)?;
         if let Some(free) = known.as_ref().and_then(|t| t.remaining) {
             if total > free {
@@ -1173,6 +1452,11 @@ impl Archive {
                 if total > free {
                     return Err(Error::NoSpace(total, free));
                 }
+            }
+            // a file already there is replaced: not while the tape's
+            // retention runs
+            if plan.iter().any(|(_, dest, d)| !d && matches!(v.index.find(dest), Some(Node::File(_)))) {
+                self.may_remove(barcode)?;
             }
             let mut done = 0u64;
             let mut first_error = None;
@@ -1250,6 +1534,7 @@ impl Archive {
         if ltfs::index::split(path).is_empty() {
             return Err(Error::Refused("tapes can't be made as folders; use Format tape".into()));
         }
+        self.may_append(barcode)?;
         self.with_volume(barcode, ui, |v| {
             self.ready_to_change(v)?;
             if v.index.find(path).is_some() {
@@ -1266,6 +1551,7 @@ impl Archive {
         if ltfs::index::split(old).is_empty() || ltfs::index::split(new).is_empty() {
             return Err(Error::Refused("tapes can't be renamed".into()));
         }
+        self.may_append(barcode)?;
         self.with_volume(barcode, ui, |v| {
             self.ready_to_change(v)?;
             if v.index.find(old).is_none() {
@@ -1286,8 +1572,12 @@ impl Archive {
         if paths.iter().any(|p| ltfs::index::split(p).is_empty()) {
             return Err(Error::Refused("tapes can't be deleted; use Forget tape to take one out of the catalog".into()));
         }
+        self.may_append(barcode)?;
+        self.may_remove(barcode)?;
         self.with_volume(barcode, ui, |v| {
             self.ready_to_change(v)?;
+            // read in from the tape: still retained?
+            self.may_remove(barcode)?;
             let now = Time::now();
             for p in paths {
                 v.index.remove(p, now);
@@ -1296,7 +1586,10 @@ impl Archive {
         })
     }
 
-    /// Format a tape as an empty LTFS volume. Everything on it is lost.
+    /// Format a tape as an empty LTFS volume. Everything on it is lost: a
+    /// tape the catalog has files on is formatted only when its settings
+    /// let it be overwritten and its retention has run out
+    /// ([`Error::Protected`]).
     /// In a standalone drive, a tape without LTFS and without a barcode in
     /// its memory is taken as `barcode` (a new tape); a tape that is
     /// another one is never formatted in its place. The cartridge in the
@@ -1312,10 +1605,13 @@ impl Archive {
     /// formatted (a new tape for a backup).
     pub(crate) fn format_checked(&self, barcode: &str, name: &str, ui: &dyn Ui, blank_confirmed: bool) -> Result<Index> {
         log!("job: format {barcode}, name {name:?}");
+        self.may_erase(barcode)?;
         let site = self.site()?;
         let mut lease = self.acquire(&site, barcode, ui, false, true)?.expect("no skip");
         let drive_name = lease.drive_name.clone();
-        if let Err(e) = self.may_format(lease.drive(), barcode, &drive_name, ui, blank_confirmed) {
+        // the cartridge is the tape, and (read in) its settings still let it
+        // be erased: the catalog may be behind the tape
+        if let Err(e) = self.may_format(lease.drive(), barcode, &drive_name, ui, blank_confirmed).and_then(|()| self.may_erase_loaded(lease.drive(), barcode)) {
             drop(lease);
             // it may have been taken for this tape only to be formatted
             site.forget(&drive_name);
@@ -1335,8 +1631,106 @@ impl Archive {
         };
         let (remaining, capacity) = drive.capacity(1).unwrap_or((None, None));
         log!("catalog {barcode}: recorded the new volume {}, generation {}", f.index.volume_uuid, f.index.generation);
-        self.catalog.lock().unwrap().import(barcode, &f.index, capacity, remaining, false)?;
+        let mut cat = self.catalog.lock().unwrap();
+        cat.import(barcode, &f.index, capacity, remaining, false)?;
+        // just written: the catalog is the tape
+        cat.set_confirmed(barcode, true)?;
+        drop(cat);
         Ok(f.index)
+    }
+
+    /// The settings checked again with the tape loaded: the catalog may be
+    /// behind it (an older copy of the catalog, or files written by another
+    /// program), and an index with files (or written later) changes what may
+    /// be erased. When the cartridge holds the catalog's volume, its index
+    /// is read into the catalog first; one that can't be read leaves the
+    /// catalog's as it is.
+    ///
+    /// It fails closed: a volume the catalog has for the tape whose label or
+    /// index can't be read isn't formatted (what it holds, and how long it
+    /// is to be kept, can't be known); taking it out of the catalog (Forget
+    /// tape) and formatting it then, confirmed, is the way. The settings
+    /// that decide are the stricter of the catalog's and those written on
+    /// the tape with its last index, unless the catalog's were changed after
+    /// that ([`TapeProtection`]).
+    fn may_erase_loaded(&self, drive: &mut TapeDrive, barcode: &str) -> Result<()> {
+        let known = self.catalog.lock().unwrap().tape(barcode)?.filter(|t| t.is_ltfs());
+        let unreadable = |what: String| {
+            log!("format {barcode}: REFUSED: {what}");
+            Error::Refused(format!(
+                "tape {barcode} wasn't formatted: {what}, so whether it may be erased can't be known. If it is to be erased anyway, take it out of the catalog first (Forget tape), then format it"
+            ))
+        };
+        // the tape as loaded: its index, and the protection written with it
+        let mut on_tape: Option<Tape> = None;
+        match ltfs::volume::identify(drive) {
+            Ok(Some((_, label))) => {
+                let ours = known.as_ref().is_some_and(|t| t.uuid == label.volume_uuid);
+                match Volume::mount(drive, barcode, &self.creator) {
+                    Ok(mut v) => {
+                        if ours {
+                            self.sync(&mut v)?;
+                        }
+                        if let Some(p) = TapeProtection::of(&v.index) {
+                            let (files, bytes) = v.index.totals();
+                            let written = (files > 0).then_some(v.index.update_time);
+                            on_tape = Some(Tape {
+                                barcode: barcode.to_owned(),
+                                uuid: v.index.volume_uuid.clone(),
+                                files,
+                                bytes,
+                                updated: Some(v.index.update_time),
+                                data_written: written,
+                                overwritable: p.overwritable,
+                                retention_days: p.retention_days,
+                                policy_set: Some(Time { secs: p.set, nanos: 0 }),
+                                ..Tape::default()
+                            });
+                        }
+                    }
+                    // a volume the catalog doesn't know, formatting confirmed
+                    // by the person: nothing of the catalog's to protect
+                    Err(e) if !ours => log!("format {barcode}: the index of the volume {} can't be read ({e}); the person confirmed", label.volume_uuid),
+                    Err(e) => return Err(unreadable(format!("its index can't be read ({e})"))),
+                }
+            }
+            Ok(None) => {}
+            Err(e) if known.is_some() => return Err(unreadable(format!("its label can't be read ({e})"))),
+            Err(_) => {}
+        }
+        let Some(mut t) = self.catalog.lock().unwrap().tape(barcode)? else { return Ok(()) };
+        if let Some(tape) = on_tape {
+            let catalog_set = t.policy_set.map_or(0, |s| s.secs);
+            let tape_set = tape.policy_set.map_or(0, |s| s.secs);
+            if t.uuid != tape.uuid {
+                // the catalog has nothing on this volume (forgotten, or
+                // another one): what the tape says decides
+                log!("format {barcode}: the catalog doesn't have the volume {}: the tape's settings decide (overwritable {}, retention {} days)", tape.uuid, tape.overwritable, tape.retention_days);
+                t = tape.clone();
+            } else if catalog_set > tape_set {
+                log!("format {barcode}: the catalog's settings were changed after the tape was last written: they decide");
+            } else {
+                log!(
+                    "format {barcode}: the tape says overwritable {}, retention {} days (set {}); the catalog overwritable {}, retention {} days (set {}): the stricter decides",
+                    tape.overwritable,
+                    tape.retention_days,
+                    tape_set,
+                    t.overwritable,
+                    t.retention_days,
+                    catalog_set
+                );
+                t.overwritable &= tape.overwritable;
+                t.retention_days = t.retention_days.max(tape.retention_days);
+            }
+            // what is on the tape counts, whatever the catalog listed
+            t.files = t.files.max(tape.files);
+            t.data_written = t.data_written.max(tape.data_written);
+        }
+        if let Err(why) = t.may_overwrite(Time::now()) {
+            log!("{barcode}: REFUSED to erase: {} files on it, {why:?}", t.files);
+            return Err(Error::Protected { barcode: t.barcode, why });
+        }
+        Ok(())
     }
 
     /// Whether the cartridge in `drive` may be formatted as `barcode`. It
@@ -1379,6 +1773,13 @@ impl Archive {
             Ok(None) if says_so || blank_confirmed => return Ok(()),
             Ok(None) if known_uuid.is_some() => format!("the catalog has an LTFS volume on this tape, but the cartridge holds none, and {memory_text}"),
             Ok(None) => format!("it is blank (or in another format), and {memory_text}"),
+            // the catalog's volume, maybe: never formatted unread (see may_erase_loaded)
+            Err(e) if known_uuid.is_some() => {
+                log!("format {barcode}: REFUSED: the label of the cartridge in {drive_name} can't be read ({e})");
+                return Err(Error::Refused(format!(
+                    "tape {barcode} wasn't formatted: its label can't be read ({e}), so whether it may be erased can't be known. If it is to be erased anyway, take it out of the catalog first (Forget tape), then format it"
+                )));
+            }
             Err(e) => format!("its label can't be read ({e}), and {memory_text}"),
         };
         let yes = ui.confirm_format_unidentified(barcode, drive_name, &unclear);

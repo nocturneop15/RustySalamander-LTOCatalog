@@ -87,8 +87,11 @@ A damaged record stays damaged; a check of the whole tape keeps finding it. To s
 
 | To see | Do |
 |---|---|
-| a backup over several tapes | back up a folder of more than 256 MiB onto one ticked tape; when it is full, a new tape is asked for: `sim-move NEW001L5 mail1`, then *Retry* (a blank tape is formatted after you confirm) |
+| a backup over several tapes | back up a folder of more than 256 MiB onto one ticked tape; when it is full and no other formatted tape can take it (the pool), a new tape is asked for: `sim-move NEW001L5 mail1`, then *Retry* (a blank tape is formatted after you confirm) |
 | an archive | *Back up or archive…* → Archive, with the check after writing; the files are deleted from their place once read back the same |
+| the pool | format two tapes, tick one for a backup of more than 256 MiB: when it is full, the backup goes on with the other without asking; `sim-move <barcode> shelf` it first, and it is asked for |
+| a fresh set of tapes | when a backup asks for a new tape: `sim-move` the library's tapes to `shelf`, `sim-move NEW001L5 mail1` (a new blank tape), then *Rescan the libraries*: the tape is read and, after you confirm, formatted and used (`sim-move` can't fill slots; on the simulator the fresh tape comes through the mail slot) |
+| retention | *Tape settings…* on a tape with files: *Overwritable* and a retention of 30 days; *Format tapes…* refuses it until the retention is 0. Or back up with *Keep the data on the tapes for* 30 days: the tapes written show *kept until …* |
 | a missing tape | `sim-move <barcode> shelf`, then open a file on that tape: the window asks for it |
 | a standalone drive | `$env:LTOCATALOG_SIM_DRIVES = "1"`, then `sim-move <barcode> drive1` |
 | several libraries | `$env:LTOCATALOG_SIM_LIBRARIES = "2"`: tapes `LT2001L5` … are in the second |

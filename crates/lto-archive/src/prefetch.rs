@@ -165,7 +165,12 @@ impl Prefetch {
         let (tx, rx) = sync_channel(slots);
         let stats = Arc::new(Stats::default());
         let theirs = stats.clone();
-        let spawned = std::thread::Builder::new().name("read ahead".into()).spawn(move || read_all(files, &tx, &theirs));
+        // its lines go into the job's log, with the backup's
+        let job = lto_scsi::log::current_job();
+        let spawned = std::thread::Builder::new().name("read ahead".into()).spawn(move || {
+            let _joined = lto_scsi::log::join_job(job);
+            read_all(files, &tx, &theirs)
+        });
         let now = Instant::now();
         let queue = Queue { rx, done: false, stats, capacity: (slots * CHUNK) as u64, taken: 0, tape_waited: Duration::ZERO, started: now, last: now, last_counts: Default::default() };
         let mut queue = Box::new(queue);

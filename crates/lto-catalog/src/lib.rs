@@ -15,7 +15,7 @@ pub use rusqlite::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What the catalog knows about a tape.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tape {
     pub barcode: String,
     /// The LTFS volume's UUID; empty when the tape isn't known to hold LTFS.
@@ -44,6 +44,90 @@ pub struct Tape {
     pub condition: Vec<Condition>,
     /// When the last of that was noticed.
     pub condition_time: Option<Time>,
+    /// New files may be written onto it (backups, copies), until it is
+    /// full. A tape that isn't is closed: nothing on it changes any more.
+    pub appendable: bool,
+    /// What it holds may be erased (Format, or reused by a backup). Off
+    /// until the person turns it on; a tape with a retention becomes
+    /// overwritable by itself once the retention runs out.
+    pub overwritable: bool,
+    /// Days its data is kept after the tape was last written (0: none):
+    /// until then it isn't overwritten, whatever [`Self::overwritable`] says;
+    /// afterwards it is, whatever that says.
+    pub retention_days: u32,
+    /// When data was last written onto it, as far as the catalog knows (the
+    /// last index it recorded with files on it): its retention counts from
+    /// then, whether or not the files are still in the index (deleting them
+    /// doesn't free the tape). `None`: no data written on this volume.
+    pub data_written: Option<Time>,
+    /// When its settings (overwritable, retention) were last changed here;
+    /// `None`: never. Each index written onto the tape carries them with
+    /// this time, so a catalog that is behind the tape (an older copy) can't
+    /// loosen what the tape says.
+    pub policy_set: Option<Time>,
+    /// When a load last showed the cartridge to hold just what the catalog
+    /// has for it (its volume and index, or no volume), if it has stayed in
+    /// the libraries and drives since; `None` when not, or when the catalog
+    /// was found wrong about it.
+    pub confirmed: Option<Time>,
+}
+
+impl Default for Tape {
+    fn default() -> Tape {
+        Tape {
+            barcode: String::new(),
+            uuid: String::new(),
+            name: String::new(),
+            generation: 0,
+            updated: None,
+            capacity: None,
+            remaining: None,
+            files: 0,
+            bytes: 0,
+            write_protected: false,
+            location: String::new(),
+            note: String::new(),
+            seen: None,
+            imported: None,
+            condition: Vec::new(),
+            condition_time: None,
+            appendable: true,
+            overwritable: false,
+            retention_days: 0,
+            data_written: None,
+            policy_set: None,
+            confirmed: None,
+        }
+    }
+}
+
+/// What may be done to a tape's data: its settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// See [`Tape::appendable`].
+    pub appendable: bool,
+    /// See [`Tape::overwritable`].
+    pub overwritable: bool,
+    /// See [`Tape::retention_days`].
+    pub retention_days: u32,
+}
+
+impl Default for Policy {
+    fn default() -> Policy {
+        Policy { appendable: true, overwritable: false, retention_days: 0 }
+    }
+}
+
+/// The longest retention a tape can have: 100 years.
+pub const MAX_RETENTION_DAYS: u32 = 36_500;
+
+/// Why a tape's data may not be erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protection {
+    /// Its settings don't let it be overwritten.
+    NotOverwritable,
+    /// Its retention runs out at this time.
+    Retained(Time),
 }
 
 /// Something wrong with a tape, as the catalog remembers it until a check
@@ -60,6 +144,9 @@ pub enum Condition {
     Alert(u8),
     /// A check of the whole tape found this many files that can't be read.
     Unreadable(u64),
+    /// A check of the whole tape read this many files back other than
+    /// they were written (their checksums differ).
+    Mismatch(u64),
 }
 
 impl Condition {
@@ -72,6 +159,7 @@ impl Condition {
             Condition::Write => "write".into(),
             Condition::Alert(f) => format!("alert:{f}"),
             Condition::Unreadable(n) => format!("unreadable:{n}"),
+            Condition::Mismatch(n) => format!("mismatch:{n}"),
         }
     }
 
@@ -84,6 +172,7 @@ impl Condition {
             "write" => Some(Condition::Write),
             "alert" => v.parse().ok().filter(|f| (1..=64).contains(f)).map(Condition::Alert),
             "unreadable" => v.parse().ok().map(Condition::Unreadable),
+            "mismatch" => v.parse().ok().map(Condition::Mismatch),
             _ => None,
         }
     }
@@ -99,6 +188,7 @@ impl Condition {
                 None => format!("TapeAlert {f}"),
             },
             Condition::Unreadable(n) => format!("{n} files can't be read"),
+            Condition::Mismatch(n) => format!("{n} files read back other than written"),
         }
     }
 }
@@ -111,6 +201,55 @@ impl Tape {
     /// Whether the library has it now.
     pub fn in_library(&self) -> bool {
         !self.location.is_empty()
+    }
+
+    /// Its settings.
+    pub fn policy(&self) -> Policy {
+        Policy { appendable: self.appendable, overwritable: self.overwritable, retention_days: self.retention_days }
+    }
+
+    /// When its retention runs out: [`Self::retention_days`] after data was
+    /// last written onto it ([`Self::data_written`]; files deleted from the
+    /// index since don't shorten it). `None`: no retention, or no data ever
+    /// written on the volume.
+    pub fn retained_until(&self) -> Option<Time> {
+        if self.retention_days == 0 {
+            return None;
+        }
+        let written = self.data_written.or_else(|| if self.files > 0 { self.updated.or(self.imported) } else { None })?;
+        Some(Time { secs: written.secs.saturating_add(self.retention_days as i64 * 86_400), nanos: 0 })
+    }
+
+    /// Whether what it holds may be erased (or removed from its index) at
+    /// `now`: never while its retention runs, even with its files deleted;
+    /// then a tape without files may; one with a retention that ran out
+    /// (overwritable by itself then, whatever [`Self::overwritable`] says);
+    /// one without a retention when it is overwritable. Only changing the
+    /// tape's settings shortens a retention.
+    pub fn may_overwrite(&self, now: Time) -> std::result::Result<(), Protection> {
+        let until = self.retained_until();
+        if let Some(u) = until.filter(|u| u.secs > now.secs) {
+            return Err(Protection::Retained(u));
+        }
+        if self.files == 0 || until.is_some() || self.overwritable {
+            Ok(())
+        } else {
+            Err(Protection::NotOverwritable)
+        }
+    }
+
+    /// Whether files may be removed from its index (deleted, or replaced)
+    /// at `now`: not while its retention runs.
+    pub fn may_remove(&self, now: Time) -> std::result::Result<(), Protection> {
+        match self.retained_until() {
+            Some(u) if u.secs > now.secs => Err(Protection::Retained(u)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Its retention ran out at `now` (so it is overwritable by itself).
+    pub fn retention_over(&self, now: Time) -> bool {
+        self.retained_until().is_some_and(|u| u.secs <= now.secs)
     }
 }
 
@@ -158,12 +297,44 @@ INSERT OR IGNORE INTO meta VALUES('schema', '1');
 ";
 
 /// Columns added since the first catalogs, added to those.
+/// Each missing one is added on its own (a catalog left half upgraded, by
+/// a version that added several at once, gets the rest), all in one
+/// transaction: a failure leaves the catalog as it was.
 fn upgrade(db: &Connection) -> Result<()> {
-    let cols: Vec<String> = db.prepare("SELECT name FROM pragma_table_info('tapes')")?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
-    if !cols.iter().any(|c| c == "condition") {
-        db.execute_batch("ALTER TABLE tapes ADD COLUMN condition TEXT NOT NULL DEFAULT ''; ALTER TABLE tapes ADD COLUMN condition_time INTEGER;")?;
+    // a tape's settings: appendable, not overwritable, no retention, as
+    // every tape was before there were settings (Format then erased tapes
+    // with files: now only once they are made overwritable)
+    const COLUMNS: [(&str, &str, &str); 8] = [
+        ("condition", "TEXT NOT NULL DEFAULT ''", ""),
+        ("condition_time", "INTEGER", ""),
+        ("appendable", "INTEGER NOT NULL DEFAULT 1", ""),
+        ("overwritable", "INTEGER NOT NULL DEFAULT 0", ""),
+        ("retention_days", "INTEGER NOT NULL DEFAULT 0", ""),
+        ("confirmed", "INTEGER", ""),
+        // data written: as far as the catalog knows, its last index with files
+        ("data_written", "INTEGER", "UPDATE tapes SET data_written = COALESCE(updated, imported) WHERE files > 0"),
+        ("policy_set", "INTEGER", ""),
+    ];
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<()> {
+        let cols: Vec<String> = db.prepare("SELECT name FROM pragma_table_info('tapes')")?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+        for (name, kind, fill) in COLUMNS {
+            if !cols.iter().any(|c| c == name) {
+                db.execute_batch(&format!("ALTER TABLE tapes ADD COLUMN {name} {kind};"))?;
+                if !fill.is_empty() {
+                    db.execute_batch(fill)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => db.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 fn time(secs: Option<i64>, ns: Option<i64>) -> Option<Time> {
@@ -247,10 +418,16 @@ impl Catalog {
             imported: time(r.get(14)?, None),
             condition: r.get::<_, String>(15)?.split(';').filter_map(Condition::parse).collect(),
             condition_time: time(r.get(16)?, None),
+            appendable: r.get::<_, i64>(17)? != 0,
+            overwritable: r.get::<_, i64>(18)? != 0,
+            retention_days: r.get::<_, i64>(19)?.clamp(0, MAX_RETENTION_DAYS as i64) as u32,
+            confirmed: time(r.get(20)?, None),
+            data_written: time(r.get(21)?, None),
+            policy_set: time(r.get(22)?, None),
         })
     }
 
-    const TAPE_COLS: &'static str = "barcode, uuid, name, generation, updated, updated_ns, capacity, remaining, files, bytes, write_protected, location, note, seen, imported, condition, condition_time";
+    const TAPE_COLS: &'static str = "barcode, uuid, name, generation, updated, updated_ns, capacity, remaining, files, bytes, write_protected, location, note, seen, imported, condition, condition_time, appendable, overwritable, retention_days, confirmed, data_written, policy_set";
 
     /// Every tape, by barcode.
     pub fn tapes(&self) -> Result<Vec<Tape>> {
@@ -310,7 +487,9 @@ impl Catalog {
         }
         tx.execute(
             "UPDATE tapes SET uuid = ?2, name = ?3, generation = ?4, updated = ?5, updated_ns = ?6, capacity = COALESCE(?7, capacity), remaining = COALESCE(?8, remaining),
-             files = ?9, bytes = ?10, write_protected = ?11, imported = ?12 WHERE barcode = ?1",
+             files = ?9, bytes = ?10, write_protected = ?11, imported = ?12,
+             data_written = CASE WHEN ?9 > 0 THEN MAX(?5, COALESCE(CASE WHEN uuid = ?2 THEN data_written END, 0)) WHEN uuid = ?2 THEN data_written ELSE NULL END
+             WHERE barcode = ?1",
             params![
                 barcode,
                 index.volume_uuid,
@@ -335,8 +514,26 @@ impl Catalog {
         tx.execute("INSERT OR IGNORE INTO tapes(barcode) VALUES(?1)", [barcode])?;
         tx.execute("DELETE FROM entries WHERE tape = ?1", [barcode])?;
         tx.execute(
-            "UPDATE tapes SET uuid = '', name = '', generation = 0, files = 0, bytes = 0, write_protected = ?2, imported = ?3 WHERE barcode = ?1",
+            "UPDATE tapes SET uuid = '', name = '', generation = 0, files = 0, bytes = 0, write_protected = ?2, imported = ?3, confirmed = ?3, data_written = NULL WHERE barcode = ?1",
             params![barcode, write_protected as i64, Time::now().secs],
+        )?;
+        tx.commit()
+    }
+
+    /// The tape no longer holds the volume the catalog has for it (it was
+    /// erased, or formatted by something else): everything the catalog knew
+    /// of that volume goes (its listing, its settings, what was wrong with
+    /// it), as for a tape imported for the first time; where it is and its
+    /// note stay. `write_protected`: `None` keeps what the catalog has.
+    pub fn start_over(&mut self, barcode: &str, write_protected: Option<bool>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO tapes(barcode) VALUES(?1)", [barcode])?;
+        tx.execute("DELETE FROM entries WHERE tape = ?1", [barcode])?;
+        tx.execute(
+            "UPDATE tapes SET uuid = '', name = '', generation = 0, updated = NULL, updated_ns = NULL, remaining = NULL, files = 0, bytes = 0,
+             write_protected = COALESCE(?2, write_protected), imported = ?3, condition = '', condition_time = NULL,
+             appendable = 1, overwritable = 0, retention_days = 0, confirmed = NULL, data_written = NULL, policy_set = NULL WHERE barcode = ?1",
+            params![barcode, write_protected.map(|w| w as i64), Time::now().secs],
         )?;
         tx.commit()
     }
@@ -351,12 +548,51 @@ impl Catalog {
             tx.execute("INSERT OR IGNORE INTO tapes(barcode) VALUES(?1)", [barcode])?;
             tx.execute("UPDATE tapes SET location = ?2, seen = ?3 WHERE barcode = ?1", params![barcode, loc, now])?;
         }
+        // out of the libraries and drives: it may come back changed
+        tx.execute("UPDATE tapes SET confirmed = NULL WHERE location = ''", [])?;
         tx.commit()
+    }
+
+    /// The cartridge was just shown to hold what the catalog has for the
+    /// tape (`true`: now), or the catalog was found wrong about it (`false`).
+    pub fn set_confirmed(&self, barcode: &str, yes: bool) -> Result<()> {
+        self.db.execute("UPDATE tapes SET confirmed = ?2 WHERE barcode = ?1", params![barcode, yes.then(|| Time::now().secs)])?;
+        Ok(())
     }
 
     pub fn set_note(&self, barcode: &str, note: &str) -> Result<()> {
         self.ensure(barcode)?;
         self.db.execute("UPDATE tapes SET note = ?2 WHERE barcode = ?1", params![barcode, note])?;
+        Ok(())
+    }
+
+    /// Keep the tape's data at least `days` after it was last written: a
+    /// backup's retention, applied to the tapes it wrote. A longer
+    /// retention the tape already has stays.
+    pub fn keep_at_least(&self, barcode: &str, days: u32) -> Result<()> {
+        self.ensure(barcode)?;
+        self.db.execute(
+            "UPDATE tapes SET retention_days = ?2, policy_set = MAX(?3, COALESCE(policy_set, 0) + 1) WHERE barcode = ?1 AND retention_days < ?2",
+            params![barcode, days.min(MAX_RETENTION_DAYS) as i64, Time::now().secs],
+        )?;
+        Ok(())
+    }
+
+    /// The tape's settings: whether it takes new files, whether it may be
+    /// overwritten, and how long its data is kept.
+    pub fn set_policy(&self, barcode: &str, policy: Policy) -> Result<()> {
+        self.set_policy_at(barcode, policy, Time::now())
+    }
+
+    /// [`Self::set_policy`], as if done at `at` ([`Tape::policy_set`]).
+    pub fn set_policy_at(&self, barcode: &str, policy: Policy, at: Time) -> Result<()> {
+        self.ensure(barcode)?;
+        self.db.execute(
+            // always later than the last change (a tape written in the same
+            // second carries that one): a change is never taken for older
+            "UPDATE tapes SET appendable = ?2, overwritable = ?3, retention_days = ?4, policy_set = MAX(?5, COALESCE(policy_set, 0) + 1) WHERE barcode = ?1",
+            params![barcode, policy.appendable as i64, policy.overwritable as i64, policy.retention_days.min(MAX_RETENTION_DAYS) as i64, at.secs],
+        )?;
         Ok(())
     }
 
@@ -615,6 +851,94 @@ mod tests {
         c.forget("ABC123L5").unwrap();
         assert_eq!(c.tapes().unwrap().len(), 1);
         assert!(c.files_under("ABC123L5", "").unwrap().is_empty());
+    }
+
+    /// A tape's settings: appendable and not overwritable at first (old
+    /// catalogs too), kept across imports; retention keeps a tape with files
+    /// from being overwritten until it runs out, whatever the setting says.
+    #[test]
+    fn settings_and_retention() {
+        let db_file = std::env::temp_dir().join(format!("lto-cat-policy-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&db_file);
+        {
+            let db = Connection::open(&db_file).unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.execute("INSERT INTO tapes(barcode) VALUES('OLD001L5')", []).unwrap();
+        }
+        let mut c = Catalog::open(&db_file).unwrap();
+        let old = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!(old.policy(), Policy::default());
+        assert_eq!((old.appendable, old.overwritable, old.retention_days), (true, false, 0));
+
+        // a catalog left half upgraded (an older version added three
+        // columns at once and stopped after the first): the rest are added
+        {
+            let db = Connection::open(&db_file).unwrap();
+            db.execute_batch("ALTER TABLE tapes DROP COLUMN overwritable; ALTER TABLE tapes DROP COLUMN retention_days;").unwrap();
+        }
+        drop(c);
+        let mut c = Catalog::open(&db_file).unwrap();
+        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().policy(), Policy::default());
+
+        let mut ix = Index::new("uuid-p", "t", "Vol");
+        let written = Time { secs: 1_000_000, nanos: 0 };
+        ix.update_time = written;
+        // empty: nothing to protect
+        c.import("OLD001L5", &ix, None, None, false).unwrap();
+        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().may_overwrite(Time::now()), Ok(()));
+        ix.put("", file("a", 1), written).unwrap();
+        ix.update_time = written;
+        c.import("OLD001L5", &ix, None, None, false).unwrap();
+        let t = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!(t.may_overwrite(Time::now()), Err(Protection::NotOverwritable));
+
+        c.set_policy("OLD001L5", Policy { appendable: false, overwritable: true, retention_days: 10 }).unwrap();
+        // kept when the tape is read again
+        c.import("OLD001L5", &ix, None, None, false).unwrap();
+        let t = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!(t.policy(), Policy { appendable: false, overwritable: true, retention_days: 10 });
+        let until = Time { secs: written.secs + 10 * 86_400, nanos: 0 };
+        assert_eq!(t.retained_until(), Some(until));
+        // overwritable, but retained: refused until the retention runs out
+        assert_eq!(t.may_overwrite(Time { secs: until.secs - 1, nanos: 0 }), Err(Protection::Retained(until)));
+        assert_eq!(t.may_overwrite(Time { secs: until.secs + 1, nanos: 0 }), Ok(()));
+        // the retention changed in the settings: overwritable now
+        c.set_policy("OLD001L5", Policy { retention_days: 0, ..t.policy() }).unwrap();
+        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().may_overwrite(Time { secs: until.secs - 1, nanos: 0 }), Ok(()));
+        // not overwritable, with a retention: overwritable by itself once it
+        // runs out
+        c.set_policy("OLD001L5", Policy { appendable: true, overwritable: false, retention_days: 10 }).unwrap();
+        let t = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!(t.may_overwrite(Time { secs: until.secs - 1, nanos: 0 }), Err(Protection::Retained(until)));
+        assert!(!t.retention_over(Time { secs: until.secs - 1, nanos: 0 }));
+        assert_eq!(t.may_overwrite(Time { secs: until.secs + 1, nanos: 0 }), Ok(()));
+        assert!(t.retention_over(Time { secs: until.secs + 1, nanos: 0 }));
+        // its files deleted from the index: still retained, from when the
+        // data was written (the index written later doesn't count)
+        let mut emptied = ix.clone();
+        emptied.remove("a", written);
+        emptied.update_time = Time { secs: written.secs + 5 * 86_400, nanos: 0 };
+        c.import("OLD001L5", &emptied, None, None, false).unwrap();
+        let t = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!((t.files, t.data_written), (0, Some(written)));
+        assert_eq!(t.may_overwrite(Time { secs: until.secs - 1, nanos: 0 }), Err(Protection::Retained(until)));
+        assert_eq!(t.may_remove(Time { secs: until.secs - 1, nanos: 0 }), Err(Protection::Retained(until)));
+        assert_eq!(t.may_overwrite(Time { secs: until.secs + 1, nanos: 0 }), Ok(()));
+        // another volume on it (formatted): nothing written on that one yet
+        c.import("OLD001L5", &Index::new("uuid-q", "t", "New"), None, None, false).unwrap();
+        let t = c.tape("OLD001L5").unwrap().unwrap();
+        assert_eq!((t.data_written, t.retained_until()), (None, None));
+        c.import("OLD001L5", &ix, None, None, false).unwrap();
+        // a backup's retention: longer kept, shorter doesn't shorten it
+        c.keep_at_least("OLD001L5", 30).unwrap();
+        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().retention_days, 30);
+        c.keep_at_least("OLD001L5", 5).unwrap();
+        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().retention_days, 30);
+        // a new tape: the defaults; too long a retention is cut
+        c.set_policy("NEW001L5", Policy { retention_days: u32::MAX, ..Policy::default() }).unwrap();
+        assert_eq!(c.tape("NEW001L5").unwrap().unwrap().retention_days, MAX_RETENTION_DAYS);
+        drop(c);
+        let _ = std::fs::remove_file(&db_file);
     }
 
     /// A tape's condition is kept, added to, and cleared; a catalog from

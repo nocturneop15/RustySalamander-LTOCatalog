@@ -10,6 +10,14 @@ use super::*;
 /// Held by the tests that set `LTOCATALOG_SIM`, which the process shares.
 static SIM_ENV: Mutex<()> = Mutex::new(());
 
+/// Held by the tests that save the Library settings (which open or close
+/// the process's log) and the one that reads that log.
+static MAIN_LOG: Mutex<()> = Mutex::new(());
+
+fn main_log() -> std::sync::MutexGuard<'static, ()> {
+    MAIN_LOG.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn plugin(asker: Option<Asker>) -> (SimLibrary, LtoCatalog, PathBuf) {
     let sim = SimLibrary::new(&Config::default());
     let archive = Archive::new(Box::new(sim.clone()), Catalog::in_memory().unwrap(), "test");
@@ -193,13 +201,14 @@ fn starts_through_the_program() {
     let dir = std::env::temp_dir().join(format!("ltocatalog-start-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     Settings { catalog: dir.join("cat.sqlite").display().to_string(), log: "off".into(), ..Settings::default() }.save(&dir.join("settings")).unwrap();
+    let _log = main_log();
     let _env = SIM_ENV.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the tests that read the variable hold SIM_ENV
     unsafe { std::env::set_var("LTOCATALOG_SIM", dir.join("sim.bin")) };
     let desc = unsafe { &*rustysalamander_plugin() };
     let p = unsafe { sal_plugin_api::host::start(desc, &HOST, &dir) }.unwrap();
     assert_eq!(p.id(), "ltocatalog");
-    assert_eq!(p.commands().len(), 13);
+    assert_eq!(p.commands().len(), 14);
     p.run("inventory", &Values::new()).unwrap();
     assert_eq!(p.list(&root(), "").unwrap().items.len(), 6);
     assert!(dir.join("cat.sqlite").exists() && dir.join("sim.bin").exists());
@@ -321,6 +330,7 @@ fn standalone_drive_in_the_plugin() {
 /// name with control characters and a catalog that is a device are refused.
 #[test]
 fn hostile_input_in_every_form() {
+    let _log = main_log();
     // Save opens the devices again, as LTOCATALOG_SIM says
     let _env = SIM_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let (_sim, p, dir) = plugin(None);
@@ -457,6 +467,25 @@ fn search_the_catalog_and_copy_from_the_results() {
     assert!(p.list(&res.mount.root(), "").is_err());
     drop(p);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Inventory reads what the libraries last read; Rescan has them scan
+/// every slot (INITIALIZE ELEMENT STATUS) and waits while they are busy
+/// scanning before reading the inventory.
+#[test]
+fn rescan_has_the_library_scan_its_slots() {
+    use lto_scsi::sense::{key, Sense};
+    let (sim, p, _dir) = plugin(None);
+    let Reply::Message(m) = p.run("inventory", &Values::new()).unwrap() else { panic!() };
+    assert_eq!(sim.count(0x07), 0, "Inventory doesn't scan");
+    assert!(m.contains("Rescan"), "{m}");
+    // the library answers at once, then is becoming ready while it scans
+    let ready_before = sim.count(0x00);
+    sim.state.lock().unwrap().fail_next = Some((0x00, Sense::new(key::NOT_READY, 0x04, 0x01)));
+    let Reply::Message(m) = p.run("rescan", &Values::new()).unwrap() else { panic!() };
+    assert_eq!(sim.count(0x07), 1, "Rescan scans");
+    assert!(sim.count(0x00) >= ready_before + 2, "waited for the scan");
+    assert!(m.contains("Tapes in the libraries and drives") && !m.contains("Rescan"), "{m}");
 }
 
 /// Several tapes formatted in one job: the form lists the tapes in the
@@ -636,6 +665,7 @@ fn the_items_selected_are_archived_through_the_form() {
 /// settings file.
 #[test]
 fn the_interim_index_is_a_library_setting() {
+    let _log = main_log();
     let (_sim, p, dir) = plugin(None);
     // Save opens the devices again: a simulated library of its own
     let _env = SIM_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,4 +745,71 @@ fn a_damaged_tape_is_warned_about_checked_and_reported() {
     let Reply::Message(m) = p.run("backup_do", &vals(&[("folder", &src.display().to_string()), ("what", "all"), ("tape:LTO005L5", "1")])).unwrap() else { panic!() };
     assert!(m.contains("The backup didn't start:"), "{m}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Tape settings: the form shows the tape's, saving keeps them (a form
+/// without them changes only the note), a bad retention is refused, and
+/// the tape lists and the refusals say what they are.
+#[test]
+fn tape_settings_are_kept_and_shown() {
+    let (_sim, p, _dir) = plugin(None);
+    p.run("inventory", &Values::new()).unwrap();
+    p.run("format_do", &vals(&[("tape:LTO001L5", "1"), ("tape:LTO002L5", "1"), ("confirm", "ERASE")])).unwrap();
+    let tape = |b: &str| p.archive().catalog.lock().unwrap().tape(b).unwrap().unwrap();
+    // the form: a new tape is appendable, not overwritable, no retention
+    let selected = sal_plugin_api::ui::encode(&[sal_plugin_api::ui::path_value(&root().join("LTO001L5"))]);
+    let Reply::Form(f) = p.run("note", &vals(&[("selected", &selected)])).unwrap() else { panic!("no form") };
+    let value = |id: &str| f.fields.iter().find(|x| x.id == id).map(|x| x.value.clone()).unwrap();
+    assert_eq!((value("barcode"), value("appendable"), value("overwritable"), value("retention")), ("LTO001L5".into(), "1".into(), String::new(), "0".into()));
+
+    p.run("note_do", &vals(&[("barcode", "LTO001L5"), ("note", "vault"), ("appendable", ""), ("overwritable", "1"), ("retention", "30")])).unwrap();
+    let t = tape("LTO001L5");
+    assert_eq!((t.note.as_str(), t.appendable, t.overwritable, t.retention_days), ("vault", false, true, 30));
+    // an older form, with the note only: the settings stay
+    p.run("note_do", &vals(&[("barcode", "LTO001L5"), ("note", "shelf")])).unwrap();
+    assert_eq!(tape("LTO001L5").policy(), Policy { appendable: false, overwritable: true, retention_days: 30 });
+    for bad in ["-1", "ten", "99999999"] {
+        assert_eq!(p.run("note_do", &vals(&[("barcode", "LTO001L5"), ("retention", bad)])).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
+    }
+
+    // not appendable: a copy onto it is refused, and it isn't offered for a backup
+    let e = p.run("backup_do", &vals(&[("tape:LTO001L5", "1"), ("source_items", &sal_plugin_api::ui::encode(&[_dir.display().to_string()])), ("pick:0", "1")])).unwrap();
+    assert!(matches!(&e, Reply::Message(m) if m.contains("not to take new files")), "{e:?}");
+    let Reply::Message(status) = p.run("status", &Values::new()).unwrap() else { panic!() };
+    assert!(status.lines().any(|l| l.starts_with("LTO001L5") && l.contains("not appendable")), "{status}");
+    // LTO002L5 holds a file and isn't overwritable: Format says how to allow it
+    let f = _dir.join("one.txt");
+    fs::write(&f, b"x").unwrap();
+    p.archive().write("LTO002L5", &[(f, "one.txt".into())], &lto_archive::NoUi, &mut |_, _| true).unwrap();
+    let e = p.run("format_do", &vals(&[("barcode", "LTO002L5"), ("confirm", "LTO002L5")])).unwrap_err();
+    assert!(e.to_string().contains("Overwritable"), "{e}");
+    assert_eq!(tape("LTO002L5").files, 1);
+}
+
+/// A job (here a format, then a backup through the form) logs into a file
+/// of its own in `logs`; the main log keeps what isn't a job and says where
+/// each job's log is.
+#[test]
+fn every_job_has_its_own_log() {
+    let _log = main_log();
+    let (_sim, p, dir) = plugin(None);
+    let main = place::log_file(&dir);
+    lto_scsi::log::open(&main).unwrap();
+    p.run("inventory", &Values::new()).unwrap();
+    p.run("format_do", &vals(&[("tape:LTO001L5", "1"), ("confirm", "ERASE")])).unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"job").unwrap();
+    p.run("backup_do", &vals(&[("tape:LTO001L5", "1"), ("source_items", &sal_plugin_api::ui::encode(&[src.display().to_string()])), ("pick:0", "1")])).unwrap();
+    lto_scsi::log::close();
+    let logs: Vec<PathBuf> = fs::read_dir(place::job_logs(&main)).unwrap().map(|e| e.unwrap().path()).collect();
+    let named = |job: &str| logs.iter().find(|f| f.file_name().unwrap().to_string_lossy().starts_with(&format!("{job} "))).unwrap_or_else(|| panic!("no {job} log in {logs:?}"));
+    let (format, backup) = (fs::read_to_string(named("format")).unwrap(), fs::read_to_string(named("backup")).unwrap());
+    assert!(format.contains("LTO Catalog") && format.contains("command format_do: confirm=") && format.contains("command format_do: done"), "{format}");
+    assert!(backup.contains("backup done: 1 files") && !backup.contains("format_do"), "{backup}");
+    // the main log is the process's: other tests write into it too
+    let text: String = fs::read_to_string(&main).unwrap().lines().filter(|l| l.contains("[tests::every_job_has_its_own_log]")).map(|l| format!("{l}\n")).collect();
+    assert!(text.contains("command inventory"), "{text}");
+    assert!(text.contains("format: logged in") && text.contains("command format_do: done; its log"), "{text}");
+    assert!(!text.contains("command format_do: confirm=") && !text.contains("backup done:"), "the jobs' lines are in their logs:\n{text}");
 }

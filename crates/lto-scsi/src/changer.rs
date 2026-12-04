@@ -8,6 +8,10 @@ const T_SHORT: u32 = 60;
 const T_MOVE: u32 = 15 * 60;
 const T_INIT: u32 = 60 * 60;
 
+/// How long a library may stay "becoming ready" after it took
+/// INITIALIZE ELEMENT STATUS (one that scans after answering).
+const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// How many times a robot's command is sent again after UNIT ATTENTION.
 const ATTENTION_RETRIES: usize = 5;
 
@@ -184,8 +188,41 @@ impl Changer {
     }
 
     /// INITIALIZE ELEMENT STATUS: scan every slot's barcode again (slow).
+    /// A library that answers at once and scans afterwards says it is
+    /// becoming ready meanwhile: that is waited for, so the inventory read
+    /// next is the new one. How long it all took goes into the log.
     pub fn rescan(&mut self) -> Result<()> {
-        run_robot(&mut *self.t, "INITIALIZE ELEMENT STATUS", &[0x07, 0, 0, 0, 0, 0], None, T_INIT).map(|_| ())
+        let started = std::time::Instant::now();
+        crate::log!("rescan: INITIALIZE ELEMENT STATUS sent to {}", self.t.describe());
+        run_robot(&mut *self.t, "INITIALIZE ELEMENT STATUS", &[0x07, 0, 0, 0, 0, 0], None, T_INIT)?;
+        let answered = started.elapsed();
+        self.wait_ready(SCAN_LIMIT)?;
+        let total = started.elapsed();
+        crate::log!(
+            "rescan: the library answered after {:.1} s and was ready after {:.1} s{}",
+            answered.as_secs_f64(),
+            total.as_secs_f64(),
+            if total.as_secs() < 5 {
+                "; that quick, it didn't scan the slots now (libraries scan a magazine or the slots when a door or magazine is closed, and keep what they read)"
+            } else {
+                ""
+            }
+        );
+        Ok(())
+    }
+
+    /// Wait, at most `limit`, while the changer says it is becoming ready
+    /// (or has news: UNIT ATTENTION).
+    fn wait_ready(&mut self, limit: std::time::Duration) -> Result<()> {
+        let started = std::time::Instant::now();
+        loop {
+            match crate::test_unit_ready(&mut *self.t)? {
+                None => return Ok(()),
+                Some(s) if s.key == crate::sense::key::UNIT_ATTENTION => continue,
+                Some(s) if s.becoming_ready() && started.elapsed() < limit => std::thread::sleep(std::time::Duration::from_secs(2)),
+                Some(s) => return Err(Error::Check { op: "TEST UNIT READY", sense: s }),
+            }
+        }
     }
 
     /// READ ELEMENT STATUS of every element, kind by kind.

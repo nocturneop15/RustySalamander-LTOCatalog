@@ -8,6 +8,11 @@
 //!
 //! The file is cut at [`MAX_BYTES`]: `name.log` becomes `name.1.log` (and
 //! that one `name.2.log`…), [`KEEP`] old files are kept.
+//!
+//! A job (a backup, a check, a format, a copy…) has a log file of its own
+//! ([`start_job`]): while it runs, what its thread logs goes there, and
+//! what the rest of the program does goes on into the main file. Threads a
+//! job starts join its log ([`current_job`], [`join_job`]).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -15,7 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A log file is cut when it grows past this.
@@ -32,20 +37,133 @@ struct Sink {
 static ON: AtomicBool = AtomicBool::new(false);
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
+impl Sink {
+    /// `path`, appended to.
+    fn open(path: &Path) -> std::io::Result<Sink> {
+        if let Some(d) = path.parent() {
+            fs::create_dir_all(d)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            size = start_utf8(&mut file);
+        }
+        Ok(Sink { path: path.to_path_buf(), file, size })
+    }
+
+    fn put(&mut self, text: &str) {
+        if self.size + text.len() as u64 > MAX_BYTES {
+            rotate(self);
+        }
+        if self.file.write_all(text.as_bytes()).is_ok() {
+            self.size += text.len() as u64;
+        }
+    }
+}
+
+thread_local! {
+    /// The log of the job this thread works for, if any.
+    static JOB: RefCell<Option<Arc<Mutex<Sink>>>> = const { RefCell::new(None) };
+}
+
 /// Start writing the log to `path` (appended to). Another file already
 /// open is closed first.
 pub fn open(path: &Path) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        fs::create_dir_all(d)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let mut size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
-        size = start_utf8(&mut file);
-    }
-    *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sink { path: path.to_path_buf(), file, size });
+    let sink = Sink::open(path)?;
+    *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     ON.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// A job's log, open while this lives: what this thread logs goes into
+/// its file instead of the main one. Dropped, the thread logs where it did
+/// before.
+pub struct JobLog {
+    path: PathBuf,
+    before: Option<Arc<Mutex<Sink>>>,
+}
+
+impl JobLog {
+    /// The job's file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for JobLog {
+    fn drop(&mut self) {
+        // what the job's thread counted is the job's
+        flush_counts();
+        let before = self.before.take();
+        JOB.with(|j| *j.borrow_mut() = before);
+    }
+}
+
+/// Start a job's log in `path` (a new file, or appended to): see
+/// [`JobLog`]. What this thread counted before goes where it belongs first.
+pub fn start_job(path: &Path) -> std::io::Result<JobLog> {
+    let sink = Arc::new(Mutex::new(Sink::open(path)?));
+    flush_counts();
+    let before = JOB.with(|j| j.borrow_mut().replace(sink));
+    Ok(JobLog { path: path.to_path_buf(), before })
+}
+
+/// The log of the job this thread works for, to hand to a thread it starts.
+#[derive(Clone)]
+pub struct Job(Arc<Mutex<Sink>>);
+
+/// This thread's job log, if it works for a job.
+pub fn current_job() -> Option<Job> {
+    JOB.with(|j| j.borrow().clone().map(Job))
+}
+
+/// A thread started by a job logs into the job's log while this lives.
+pub struct Joined(());
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        flush_counts();
+        JOB.with(|j| *j.borrow_mut() = None);
+    }
+}
+
+/// Log into `job`'s log on this thread (nothing changes for `None`).
+pub fn join_job(job: Option<Job>) -> Joined {
+    if let Some(Job(sink)) = job {
+        JOB.with(|j| *j.borrow_mut() = Some(sink));
+    }
+    Joined(())
+}
+
+/// A file for a job's log in the folder `dir`: `<name>.log`, or
+/// `<name> (2).log`… when that is taken.
+pub fn job_file(dir: &Path, name: &str) -> PathBuf {
+    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let mut path = dir.join(format!("{clean}.log"));
+    let mut n = 2;
+    while path.exists() && n < 1000 {
+        path = dir.join(format!("{clean} ({n}).log"));
+        n += 1;
+    }
+    path
+}
+
+/// Delete the oldest log files (`*.log`) in the folder `dir`, so `keep`
+/// stay. Those that can't be deleted (open) stay.
+pub fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut logs: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")) && e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort();
+    for (_, p) in &logs[..logs.len() - keep] {
+        let _ = fs::remove_file(p);
+    }
 }
 
 /// Stop writing the log.
@@ -55,9 +173,9 @@ pub fn close() {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Whether a log is being written.
+/// Whether a log is being written (the main one, or this thread's job's).
 pub fn enabled() -> bool {
-    ON.load(Ordering::Relaxed)
+    ON.load(Ordering::Relaxed) || JOB.with(|j| j.borrow().is_some())
 }
 
 /// The file being written, if any.
@@ -71,13 +189,13 @@ pub fn line(args: fmt::Arguments<'_>) {
         return;
     }
     let text = format!("{} [{}] {args}\r\n", stamp(SystemTime::now()), thread());
-    let mut g = SINK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = g.as_mut() else { return };
-    if s.size + text.len() as u64 > MAX_BYTES {
-        rotate(s);
+    if let Some(job) = JOB.with(|j| j.borrow().clone()) {
+        job.lock().unwrap_or_else(|e| e.into_inner()).put(&text);
+        return;
     }
-    if s.file.write_all(text.as_bytes()).is_ok() {
-        s.size += text.len() as u64;
+    let mut g = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut() {
+        s.put(&text);
     }
 }
 
@@ -273,6 +391,44 @@ mod tests {
         let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
         assert!(text.contains("Účetnictví\\Příliš žluťoučký kůň.txt") && text.contains("again"), "{text}");
         let _ = fs::remove_file(&file);
+    }
+
+    /// While a job's log is open, its thread (and a thread that joins it)
+    /// logs there, other threads don't, and the thread afterwards doesn't.
+    /// Job files don't overwrite each other; the oldest are pruned.
+    #[test]
+    fn a_job_has_a_log_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("lto-log-jobs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // without the main log (global: other tests run beside this one)
+        let first = job_file(&dir, "backup 2026-12-04 10.00.00");
+        {
+            let job = start_job(&first).unwrap();
+            assert!(enabled());
+            line(format_args!("in the job"));
+            let theirs = current_job();
+            std::thread::spawn(move || {
+                let _joined = join_job(theirs);
+                line(format_args!("read ahead, for the job"));
+            })
+            .join()
+            .unwrap();
+            std::thread::spawn(|| assert!(current_job().is_none(), "another thread isn't the job's")).join().unwrap();
+            assert_eq!(job.path(), first);
+        }
+        assert!(current_job().is_none(), "the job is over");
+        let text = fs::read_to_string(&first).unwrap();
+        assert!(text.contains("in the job") && text.contains("read ahead, for the job"), "{text}");
+        let second = job_file(&dir, "backup 2026-12-04 10.00.00");
+        assert_eq!(second.file_name().unwrap(), "backup 2026-12-04 10.00.00 (2).log");
+        assert_eq!(job_file(&dir, "a:b").file_name().unwrap(), "a_b.log");
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&second, "x").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(dir.join("third.log"), "x").unwrap();
+        prune(&dir, 2);
+        assert!(!first.exists() && second.exists() && dir.join("third.log").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

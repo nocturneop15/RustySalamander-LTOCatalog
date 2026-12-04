@@ -4,7 +4,9 @@
 //! are written and compared with the files on disk; an archive then
 //! deletes from disk the files found the same.
 //! When a tape is full the backup goes on with the next tape ticked, then
-//! with new tapes asked for through a mail slot. When a tape fails (it
+//! with tapes from the pool (the catalog's tapes whose settings let them
+//! take the backup: see [`Archive::pool_tape`]), then with new tapes asked
+//! for through a mail slot. When a tape fails (it
 //! can't be read or written), the person can go on with another one: what
 //! that tape's index doesn't hold is written again there.
 
@@ -39,6 +41,12 @@ pub struct BackupOptions {
     /// without the date, for that). Otherwise a tape that already holds it
     /// isn't written: two backups never share a folder by chance.
     pub replace: bool,
+    /// Days the data written is kept (0: as the tapes' own settings say):
+    /// each tape written keeps at least this retention (a longer one it has
+    /// stays), so it isn't erased before it runs out, and is overwritable
+    /// by itself afterwards. Set before the first file goes onto the tape,
+    /// so a job cut short leaves what it wrote kept too.
+    pub retention_days: u32,
 }
 
 impl BackupOptions {
@@ -485,8 +493,29 @@ impl BackupReport {
 pub enum NewTapeProblem<'a> {
     /// No tape that wasn't used yet showed up in a mail slot or drive.
     NothingNew,
-    /// It holds files.
+    /// It holds files (that its settings don't let be erased, or the
+    /// person kept).
     HasData(&'a str),
+    /// Its settings say it takes no new files (it isn't appendable).
+    Closed(&'a str),
+    /// The libraries were scanned again, and no tape in them can take the
+    /// backup.
+    NothingAfterRescan,
+}
+
+/// How a tape from the pool is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PoolUse {
+    /// An LTFS volume with room: the backup is added to it.
+    Append,
+    /// In a library, never read (after a rescan: a fresh tape put in): read
+    /// first, then used as what it turns out to be.
+    Unknown,
+    /// Blank (or another format): formatted once the person confirms.
+    Blank,
+    /// Its files may be erased (overwritable, retention run out): formatted
+    /// once the person confirms.
+    Reuse,
 }
 
 /// How long to write before the index is written, so a failure (power, a
@@ -727,6 +756,9 @@ struct Run {
     written: u64,
     writing: std::time::Duration,
     report: BackupReport,
+    /// The person had the libraries scanned again (fresh tapes put in): the
+    /// tapes in them the catalog never read are in the pool too.
+    rescanned: bool,
 }
 
 /// How far a backup had got when a tape's index was last written: what a
@@ -752,6 +784,22 @@ pub(crate) fn speed(bytes: u64, took: std::time::Duration) -> Option<u64> {
 }
 
 impl Run {
+    /// Room a tape needs to be worth loading: the next file's (a tape with
+    /// less fills at once).
+    fn need(&self) -> u64 {
+        self.plan[self.next..].iter().find_map(|e| e.size).unwrap_or(0).max(1)
+    }
+
+    /// Whether the backup can be added to `t` as it is: an LTFS volume
+    /// whose settings let it take new files, with room for the next file,
+    /// and without this backup's folder from another backup.
+    fn takes(&self, cat: &Catalog, t: &Tape) -> Result<bool> {
+        Ok(t.is_ltfs()
+            && t.appendable
+            && t.remaining.is_some_and(|r| r >= self.need())
+            && (self.opts.replace || self.report.tapes.iter().any(|d| d.barcode.eq_ignore_ascii_case(&t.barcode)) || cat.entry(&t.barcode, &self.report.set)?.is_none()))
+    }
+
     fn mark(&self, on_tape: &TapeDone) -> Mark {
         Mark {
             next: self.next,
@@ -808,6 +856,7 @@ impl Run {
         // a backup only adds its own folder to the tape's newest index: a
         // catalog behind the tape (another program wrote to it, or a job
         // was cut short) is brought up to date, not a reason to stop
+        a.may_append(&v.barcode)?;
         if let Err(e) = v.writable() {
             log!("{job}: {} can't be written: {e}", v.barcode);
             return Err(e.into());
@@ -819,6 +868,15 @@ impl Run {
         if !self.opts.replace && !self.report.tapes.iter().any(|t| t.barcode == barcode) && v.index.find(&self.report.set).is_some() {
             log!("{job}: {barcode} already holds \"{}\": not written", self.report.set);
             return Err(Error::Refused(format!("tape {barcode} already holds the folder \"{}\" of another backup; its files aren't replaced. Choose another name", self.report.set)));
+        }
+        // its files replaced: not while the tape's retention runs
+        if self.opts.replace && v.index.find(&self.report.set).is_some() {
+            a.may_remove(&barcode)?;
+        }
+        if self.opts.retention_days > 0 {
+            let days = self.opts.retention_days.min(lto_catalog::MAX_RETENTION_DAYS);
+            a.catalog.lock().unwrap().keep_at_least(&barcode, days)?;
+            log!("{job}: {barcode} keeps its data at least {days} days after it is written");
         }
         let dp = ltfs::volume::part_number(v.label.data_partition) as u8;
         let capacity = v.drive().capacity(dp).ok().and_then(|(_, c)| c);
@@ -1222,6 +1280,7 @@ impl Archive {
             if !t.as_ref().is_some_and(|t| t.is_ltfs()) {
                 return Err(Error::NotLtfs(b.clone()));
             }
+            self.may_append(b)?;
         }
         let mut report = BackupReport { set: set.to_owned(), checked: opts.verify, ..BackupReport::default() };
         let mut plan = Vec::new();
@@ -1281,7 +1340,7 @@ impl Archive {
             plan.iter().filter(|e| e.size.is_none()).count(),
             report.unreadable.len()
         );
-        let mut run = Run { base: base.map(Path::to_path_buf), roots, set_disk, opts, plan, next: 0, done_files: 0, done_bytes: 0, written: 0, writing: std::time::Duration::ZERO, report };
+        let mut run = Run { base: base.map(Path::to_path_buf), roots, set_disk, opts, plan, next: 0, done_files: 0, done_bytes: 0, written: 0, writing: std::time::Duration::ZERO, report, rescanned: false };
         // whatever stops it, the backup ends with its report
         match self.onto_tapes(&mut run, &ticked, ui) {
             Ok(()) => {}
@@ -1330,8 +1389,8 @@ impl Archive {
     }
 
     /// Write the backup onto the tapes ticked, in barcode order, then onto
-    /// new ones asked for. A tape that fails is left: the person is asked
-    /// whether to go on with another.
+    /// tapes from the pool, then onto new ones asked for. A tape that fails
+    /// is left: the person is asked whether to go on with another.
     fn onto_tapes(&self, run: &mut Run, ticked: &BTreeSet<String>, ui: &dyn Ui) -> Result<()> {
         let job = run.opts.job();
         let mut queue: Vec<String> = ticked.iter().cloned().collect();
@@ -1342,18 +1401,29 @@ impl Archive {
             if ui.cancelled() {
                 return Err(Error::Cancelled);
             }
-            let barcode = match queue.pop() {
-                Some(b) => b,
-                None => {
-                    let left = run.report.total_bytes.saturating_sub(run.done_bytes);
-                    match self.new_backup_tape(job, &mut seen, left, ui)? {
-                        Some(b) => b,
+            // a tape from the pool that isn't in a library may be skipped
+            // when it is asked for
+            let (barcode, pooled) = match queue.pop() {
+                Some(b) => (b, false),
+                None => match self.pool_tape(run, &mut seen, ui)? {
+                    Some(b) => (b, true),
+                    None => match self.new_backup_tape(run, &mut seen, ui)? {
+                        Some(b) => (b, false),
                         None => return Err(Error::Cancelled),
-                    }
-                }
+                    },
+                },
             };
             log!("{job}: onto {barcode}, from file {} of {}", run.done_files, run.report.total_files);
-            let r = self.with_volume(&barcode, ui, |v| run.onto(self, v, ui));
+            let r = match self.with_volume_or_skip(&barcode, ui, pooled, |v| run.onto(self, v, ui)) {
+                Ok(Some(e)) => Ok(e),
+                Ok(None) => {
+                    log!("{job}: {barcode} from the pool wasn't put in: skipped");
+                    continue;
+                }
+                // Cancel when a tape of the pool was asked for stops the backup
+                Err(Error::NotInLibrary(b)) if pooled && b.eq_ignore_ascii_case(&barcode) => return Err(Error::Cancelled),
+                Err(e) => Err(e),
+            };
             log!("{job}: {barcode} ended: {}", match &r { Ok(e) => format!("{e:?}"), Err(e) => format!("error: {e}") });
             match r {
                 Ok(Ended::Done | Ended::Full) => {}
@@ -1376,27 +1446,161 @@ impl Archive {
         Ok(())
     }
 
+    /// The next tape from the pool for a backup whose ticked tapes are full:
+    /// one of the catalog's tapes not used or refused yet (`seen`), not
+    /// damaged, write-protected or a cleaning cartridge, whose settings let
+    /// it take the backup (appendable), as it comes first:
+    ///
+    /// - those in a library or drive before those outside (asked for, and
+    ///   may be skipped: [`Self::onto_tapes`]);
+    /// - an LTFS volume with room for the next file (and without the
+    ///   backup's folder from another backup), added to;
+    /// - in a library or drive only: a blank tape (known to hold no LTFS),
+    ///   formatted once the person confirms ([`Ui::confirm_format`]);
+    /// - in a library or drive only: a tape whose files may be erased (it is
+    ///   overwritable, its retention has run out), formatted once the person
+    ///   confirms ([`Ui::confirm_overwrite`]).
+    ///
+    /// `None`: the pool has no tape left; Cancel at a question stops the
+    /// backup. A tape that can't be formatted is noted as failed and the
+    /// next one taken.
+    fn pool_tape(&self, run: &mut Run, seen: &mut Vec<String>, ui: &dyn Ui) -> Result<Option<String>> {
+        let job = run.opts.job();
+        let need = run.need();
+        let now = Time::now();
+        let mut picks: Vec<(bool, PoolUse, Tape)> = Vec::new();
+        {
+            let cat = self.catalog.lock().unwrap();
+            for t in cat.tapes()? {
+                let tried = seen.iter().any(|s| s.eq_ignore_ascii_case(&t.barcode));
+                if tried || t.barcode.to_uppercase().starts_with("CLN") || !t.condition.is_empty() || t.write_protected || !t.appendable {
+                    continue;
+                }
+                let fits = t.capacity.is_none_or(|c| c >= need);
+                let kind = if run.takes(&cat, &t)? {
+                    PoolUse::Append
+                } else if !t.in_library() {
+                    continue;
+                } else if run.rescanned && t.imported.is_none() {
+                    PoolUse::Unknown
+                } else if !t.is_ltfs() && t.imported.is_some() {
+                    PoolUse::Blank
+                } else if t.is_ltfs() && t.files > 0 && fits && t.may_overwrite(now).is_ok() {
+                    PoolUse::Reuse
+                } else {
+                    continue;
+                };
+                picks.push((!t.in_library(), kind, t));
+            }
+        }
+        picks.sort_by(|a, b| (a.0, a.1, &a.2.barcode).cmp(&(b.0, b.1, &b.2.barcode)));
+        log!("{job}: the pool for the next {}: {}", lto_scsi::log::bytes(need), lto_scsi::log::list(picks.iter().map(|(out, k, t)| format!("{} ({k:?}{})", t.barcode, if *out { ", outside" } else { "" }))));
+        for (_, kind, t) in picks {
+            let b = t.barcode.clone();
+            seen.push(b.clone());
+            // never read: what is on it?
+            let (kind, t) = if kind == PoolUse::Unknown {
+                log!("{job}: from the pool: {b} wasn't read yet: reading it");
+                match self.import(&b, ui) {
+                    Ok(_) => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e) => {
+                        log!("{job}: from the pool: {b} can't be read: {e}");
+                        continue;
+                    }
+                }
+                let Some(t) = self.catalog.lock().unwrap().tape(&b)? else { continue };
+                let kind = {
+                    let cat = self.catalog.lock().unwrap();
+                    if run.takes(&cat, &t)? {
+                        PoolUse::Append
+                    } else if !t.is_ltfs() {
+                        PoolUse::Blank
+                    } else if t.files > 0 && t.may_overwrite(now).is_ok() {
+                        PoolUse::Reuse
+                    } else {
+                        log!("{job}: from the pool: {b} holds {} files that may not be erased, or no room: not used", t.files);
+                        continue;
+                    }
+                };
+                (kind, t)
+            } else {
+                (kind, t)
+            };
+            let answer = match kind {
+                PoolUse::Append => {
+                    log!("{job}: from the pool: {b}, {} files, {} free", t.files, lto_scsi::log::or_unknown(t.remaining.map(lto_scsi::log::bytes)));
+                    return Ok(Some(b));
+                }
+                PoolUse::Blank => ui.confirm_format(&b),
+                PoolUse::Reuse => ui.confirm_overwrite(&t),
+                PoolUse::Unknown => unreachable!("read above"),
+            };
+            log!("{job}: from the pool: {b} ({kind:?}, {} files): asked to format it: {answer:?}", t.files);
+            match answer {
+                Answer::Retry => {}
+                Answer::Skip | Answer::Rescan => continue,
+                Answer::Cancel => return Err(Error::Cancelled),
+            }
+            match self.format_checked(&b, &b, ui, kind == PoolUse::Blank) {
+                Ok(_) => return Ok(Some(b)),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e) => {
+                    log!("{job}: from the pool: {b} couldn't be formatted: {e}");
+                    run.report.failed_tapes.push((b, e.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// A new tape for a backup whose tapes are full: asked for, looked for
     /// in the mail slots and standalone drives (one not in `seen`), and
-    /// checked: an empty LTFS volume is used, a tape with files refused, a
-    /// blank one (or one without LTFS) formatted if the person confirms.
+    /// checked: an empty LTFS volume is used; a tape with files is
+    /// formatted when its settings let it be overwritten and the person
+    /// confirms, else refused; a blank one (or one without LTFS) formatted
+    /// if the person confirms; one set not to take new files refused.
     /// `None`: the person stopped the backup.
-    fn new_backup_tape(&self, job: &str, seen: &mut Vec<String>, left: u64, ui: &dyn Ui) -> Result<Option<String>> {
-        let mut problem: Option<String> = None;
+    fn new_backup_tape(&self, run: &mut Run, seen: &mut Vec<String>, ui: &dyn Ui) -> Result<Option<String>> {
+        let job = run.opts.job();
+        let left = run.report.total_bytes.saturating_sub(run.done_bytes);
+        // the last tape put in that wasn't taken: (barcode, closed by its settings)
+        let mut problem: Option<(String, bool)> = None;
         let mut nothing_new = false;
+        let mut rescan_found_nothing = false;
         loop {
             let site = self.site()?;
             let places = site.places();
-            let p = match (&problem, nothing_new) {
-                (Some(b), _) => Some(NewTapeProblem::HasData(b)),
-                (None, true) => Some(NewTapeProblem::NothingNew),
-                (None, false) => None,
+            let p = match (&problem, nothing_new, rescan_found_nothing) {
+                (Some((b, true)), _, _) => Some(NewTapeProblem::Closed(b)),
+                (Some((b, false)), _, _) => Some(NewTapeProblem::HasData(b)),
+                (None, _, true) => Some(NewTapeProblem::NothingAfterRescan),
+                (None, true, _) => Some(NewTapeProblem::NothingNew),
+                (None, false, false) => None,
             };
-            if ui.new_tape(left, &places, p) != Answer::Retry {
-                return Ok(None);
-            }
+            let answer = ui.new_tape(left, &places, p);
             problem = None;
             nothing_new = false;
+            rescan_found_nothing = false;
+            match answer {
+                Answer::Retry => {}
+                // a magazine of fresh tapes: every tape in the libraries is
+                // looked at again, those never read too
+                Answer::Rescan => {
+                    log!("{job}: the libraries are scanned again, at the person's word");
+                    self.rescan(ui)?;
+                    run.rescanned = true;
+                    match self.pool_tape(run, seen, ui)? {
+                        Some(b) => return Ok(Some(b)),
+                        None => {
+                            log!("{job}: after the rescan no tape in the libraries can take the backup");
+                            rescan_found_nothing = true;
+                            continue;
+                        }
+                    }
+                }
+                Answer::Skip | Answer::Cancel => return Ok(None),
+            }
             let Some(b) = self.look_for_new_tape(&site, seen, ui)? else {
                 nothing_new = true;
                 continue;
@@ -1406,6 +1610,11 @@ impl Archive {
             match &known {
                 Some(t) => log!("{job}: new tape {b}: in the catalog volume {}, generation {}, {} files", if t.uuid.is_empty() { "(none)" } else { t.uuid.as_str() }, t.generation, t.files),
                 None => log!("{job}: new tape {b}: not in the catalog"),
+            }
+            if known.as_ref().is_some_and(|t| !t.appendable) {
+                log!("{job}: new tape {b}: not appendable (its settings): refused");
+                problem = Some((b, true));
+                continue;
             }
             let files = match known.filter(|t| t.is_ltfs()) {
                 // files on it in the catalog: refused without loading it
@@ -1418,15 +1627,41 @@ impl Archive {
                 },
             };
             log!("{job}: new tape {b}: {}", files.map_or_else(|| "no LTFS volume on it".to_owned(), |n| format!("{n} files on it")));
+            // files on it, room for more: added to, as a tape of the pool
+            let takes = {
+                let cat = self.catalog.lock().unwrap();
+                match (files, cat.tape(&b)?) {
+                    (Some(n), Some(t)) if n > 0 => run.takes(&cat, &t)?,
+                    _ => false,
+                }
+            };
             match files {
                 Some(0) => return Ok(Some(b)),
-                Some(_) => problem = Some(b),
+                Some(_) if takes => {
+                    log!("{job}: new tape {b}: appendable, with room: added to");
+                    return Ok(Some(b));
+                }
+                // files on it: erased only when its settings let it be,
+                // once the person confirms
+                Some(_) => {
+                    let erasable = self.catalog.lock().unwrap().tape(&b)?.filter(|t| t.may_overwrite(Time::now()).is_ok());
+                    let answer = erasable.as_ref().map(|t| ui.confirm_overwrite(t));
+                    log!("{job}: new tape {b}: {}", match answer { Some(a) => format!("overwritable; asked to erase it: {a:?}"), None => "its files may not be erased (its settings): refused".into() });
+                    match answer {
+                        Some(Answer::Retry) => {
+                            self.format_checked(&b, &b, ui, false)?;
+                            return Ok(Some(b));
+                        }
+                        Some(Answer::Cancel) => return Ok(None),
+                        Some(Answer::Skip | Answer::Rescan) | None => problem = Some((b, false)),
+                    }
+                }
                 None => match ui.confirm_format(&b) {
                     Answer::Retry => {
                         self.format_checked(&b, &b, ui, true)?;
                         return Ok(Some(b));
                     }
-                    Answer::Skip => {}
+                    Answer::Skip | Answer::Rescan => {}
                     Answer::Cancel => return Ok(None),
                 },
             }

@@ -100,6 +100,15 @@ pub fn log_file(data: &Path) -> PathBuf {
     data.join("ltocatalog.log")
 }
 
+/// The folder of the jobs' own logs (a backup, a check, a format, a
+/// copy…), next to the main log `log`: `logs`.
+pub fn job_logs(log: &Path) -> PathBuf {
+    log.parent().unwrap_or(Path::new(".")).join("logs")
+}
+
+/// The jobs' logs kept in [`job_logs`]; the oldest go.
+pub const JOB_LOGS_KEPT: usize = 200;
+
 /// `ltocat`'s detailed log in the data folder `data`.
 pub fn ltocat_log_file(data: &Path) -> PathBuf {
     data.join("ltocat.log")

@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lto_archive::{Answer, Archive, IndexWarning, InterimIndex, NewTapeProblem, ReadSink, Step, Ui, VerifyReport};
-use lto_catalog::{Catalog, Condition, Tape};
+use lto_archive::{Answer, Archive, IndexWarning, InterimIndex, NewTapeProblem, OnTape, ReadSink, Step, Ui, VerifyReport};
+use lto_catalog::{Catalog, Condition, Policy, Protection, Tape};
 use lto_scsi::library::Devices;
 use lto_scsi::log;
 use ltfs::names::{from_windows, safe_relative, to_windows};
@@ -31,7 +31,7 @@ use lto_catalog::place::{self, Settings};
 use lto_scsi::site::{Ejected, Holds, Places};
 use sal_plugin_api::ui::decode;
 use sal_plugin_api::{
-    export_plugin, join_inner, mount_of, n_, tr, trf, Command, Field, FieldKind, FolderPlugin, Form, Index, Item, Mount, Plugin, Progress, Reply, Results, Sink, Values, ATTR_DIRECTORY,
+    export_plugin, join_inner, mount_of, n_, tr, trf, Command, Field, FieldKind, FolderPlugin, Form, Index, Item, ItemMark, Mount, Plugin, Progress, Reply, Results, Sink, Values, ATTR_DIRECTORY,
 };
 use lto_catalog::{Find, Found};
 
@@ -105,6 +105,7 @@ fn step_text(step: Step) -> String {
         Step::Backup { tape, files, bytes, speed: None } => trf("{barcode}: backing up, {n} of {total} files, {done} of {all}…", &[("barcode", &tape), ("n", &files.0), ("total", &files.1), ("done", &size_text(bytes.0)), ("all", &size_text(bytes.1))]),
         Step::Backup { tape, files, bytes, speed: Some(s) } => trf("{barcode}: backing up, {n} of {total} files, {done} of {all}, average {speed}/s…", &[("barcode", &tape), ("n", &files.0), ("total", &files.1), ("done", &size_text(bytes.0)), ("all", &size_text(bytes.1)), ("speed", &size_text(s))]),
         Step::NewTape => tr("waiting for a new tape in the mail slot…"),
+        Step::Rescanning => tr("scanning the libraries' barcodes again…"),
         Step::Deleting { files } => trf("deleting the files found the same on the tapes, {n} of {total}…", &[("n", &files.0), ("total", &files.1)]),
         Step::Verifying { tape, files, bytes, speed: Some(s) } => trf("{barcode}: checking, {n} of {total} files, {done} of {all}, average {speed}/s…", &[("barcode", &tape), ("n", &files.0), ("total", &files.1), ("done", &size_text(bytes.0)), ("all", &size_text(bytes.1)), ("speed", &size_text(s))]),
         Step::Verifying { tape, files, bytes, speed: None } => trf("{barcode}: checking, {n} of {total} files, {done} of {all}…", &[("barcode", &tape), ("n", &files.0), ("total", &files.1), ("done", &size_text(bytes.0)), ("all", &size_text(bytes.1))]),
@@ -149,6 +150,7 @@ fn condition_text(c: &Condition) -> String {
         Condition::Write => tr("writing it failed"),
         Condition::Alert(f) => alert_text(*f),
         Condition::Unreadable(n) => trf("{n} files can't be read", &[("n", n)]),
+        Condition::Mismatch(n) => trf("{n} files read back other than written", &[("n", n)]),
     }
 }
 
@@ -200,24 +202,43 @@ fn apply_log(data: &Path, s: &Settings) {
         return;
     }
     if lto_scsi::log::open(&file).is_ok() {
-        log!(
-            "LTO Catalog {} (interface {}), settings: changers {}, drives {}, catalog \"{}\", backup index {}",
-            env!("CARGO_PKG_VERSION"),
-            sal_plugin_api::abi::VERSION,
-            if s.changer.trim().is_empty() { "every one found" } else { s.changer.trim() },
-            if s.drives.trim().is_empty() { "all" } else { s.drives.trim() },
-            s.catalog_path(data).display(),
-            lto_archive::InterimIndex::from_key(&s.backup_index).key()
-        );
+        log!("{}", version_and_settings(data, s));
+    }
+}
+
+/// The first line of a log: the version and the settings.
+fn version_and_settings(data: &Path, s: &Settings) -> String {
+    format!(
+        "LTO Catalog {} (interface {}), settings: changers {}, drives {}, catalog \"{}\", backup index {}, read ahead {} MB",
+        env!("CARGO_PKG_VERSION"),
+        sal_plugin_api::abi::VERSION,
+        if s.changer.trim().is_empty() { "every one found" } else { s.changer.trim() },
+        if s.drives.trim().is_empty() { "all" } else { s.drives.trim() },
+        s.catalog_path(data).display(),
+        lto_archive::InterimIndex::from_key(&s.backup_index).key(),
+        s.read_ahead_mb()
+    )
+}
+
+/// The job a command runs, named for its log; `None` for what isn't one
+/// (forms, lists, settings, a tape ejected…).
+fn job_of(command: &str, input: &Values) -> Option<&'static str> {
+    match command {
+        "import_do" => Some("import"),
+        "format_do" => Some("format"),
+        "backup_do" if input.get("mode").is_some_and(|m| m == "archive") => Some("archive"),
+        "backup_do" => Some("backup"),
+        "verify_do" => Some("check"),
+        _ => None,
     }
 }
 
 /// What a command was given, for the log: the fields of the forms, not the
 /// program's look.
 fn logged_input(input: &Values) -> String {
-    const FIELDS: [&str; 31] = [
+    const FIELDS: [&str; 34] = [
         "folder", "what", "clear", "barcode", "barcodes", "confirm", "name", "note", "which", "catalog", "changer", "drives", "backup_index", "log", "selected", "other", "match", "query",
-        "tape", "path", "rescan", "items", "mode", "verify", "delete", "panel", "source_items", "other_selected", "read_ahead", "name", "dated",
+        "tape", "path", "rescan", "items", "mode", "verify", "delete", "panel", "source_items", "other_selected", "read_ahead", "name", "dated", "retention", "appendable", "overwritable",
     ];
     input
         .iter()
@@ -408,13 +429,24 @@ impl LtoCatalog {
         let mut detail = Vec::new();
         match problem {
             Some(NewTapeProblem::NothingNew) => detail.push(tr("No new tape showed up.")),
-            Some(NewTapeProblem::HasData(b)) => detail.push(trf("Tape {barcode} has files on it, so it isn't used. Take it out and put in another one.", &[("barcode", &b)])),
+            Some(NewTapeProblem::HasData(b)) => detail.push(trf("Tape {barcode} has files on it that may not be erased, so it isn't used. Take it out and put in another one, or make it overwritable in its Tape settings.", &[("barcode", &b)])),
+            Some(NewTapeProblem::Closed(b)) => detail.push(trf("Tape {barcode} is set not to take new files (Tape settings: Appendable), so it isn't used. Take it out and put in another one.", &[("barcode", &b)])),
+            Some(NewTapeProblem::NothingAfterRescan) => detail.push(tr("The libraries were scanned again, but none of their tapes can take the backup.")),
             None => {}
         }
-        detail.push(tr("A blank tape is formatted after you confirm."));
+        detail.push(tr("A blank tape is formatted after you confirm; a tape with files only when it is overwritable and its retention has run out, after you confirm."));
         let look = self.look.lock().unwrap().clone();
-        match ask::ask(&self.asks, look, tr("Back up to tapes"), text, detail.join("\n"), vec![tr("Continue"), tr("Stop the backup")], 0, 1) {
+        // a library's magazines changed for fresh tapes: scan them again
+        let mut buttons = vec![tr("Continue")];
+        if !places.libraries.is_empty() {
+            detail.push(tr("Changed a magazine (or all the tapes)? Rescan the libraries reads every barcode again and uses the fresh tapes: an empty one at once, a blank one after you confirm."));
+            buttons.push(tr("Rescan the libraries"));
+        }
+        buttons.push(tr("Stop the backup"));
+        let stop = buttons.len() - 1;
+        match ask::ask(&self.asks, look, tr("Back up to tapes"), text, detail.join("\n"), buttons, 0, stop) {
             Some(0) => Answer::Retry,
+            Some(1) if stop == 2 => Answer::Rescan,
             _ => Answer::Cancel,
         }
     }
@@ -512,6 +544,64 @@ impl LtoCatalog {
         let text = trf("The cartridge in drive {drive} can't be shown to be tape {barcode}: {why}. Format the cartridge in that drive as {barcode}? Anything on it is erased.", &[("drive", &drive), ("barcode", &barcode), ("why", &why)]);
         let look = self.look.lock().unwrap().clone();
         ask::ask(&self.asks, look, tr("Format a tape"), text, String::new(), vec![tr("Format it"), tr("Leave it")], 1, 1) == Some(0)
+    }
+
+    /// The cartridge loaded as a tape holds no LTFS volume, but the catalog
+    /// has one for it: whether to clear the catalog's listing and settings
+    /// of it. Enter keeps them.
+    fn ask_start_over(&self, t: &Tape, found: &OnTape) -> bool {
+        let none = String::new();
+        let other = match found {
+            OnTape::Volume { belongs_to: Some(o), .. } => o,
+            _ => &none,
+        };
+        let what = [("barcode", &t.barcode as &dyn std::fmt::Display), ("files", &t.files), ("size", &size_text(t.bytes)), ("other", other)];
+        let (title, text) = match found {
+            OnTape::Nothing => (
+                tr("Tape not formatted"),
+                trf("Tape {barcode} isn't formatted for LTFS, but the catalog still lists {files} files ({size}) on it. If the tape was erased or formatted by something else (a library's test, another program), clear the catalog's listing and settings of it, as for a tape imported for the first time? If the cartridge loaded isn't really {barcode}, keep them.", &what),
+            ),
+            OnTape::Volume { belongs_to: Some(_), .. } => (
+                tr("Another volume on the tape"),
+                trf("The cartridge loaded as tape {barcode} says it is {barcode}, but it holds the LTFS volume the catalog has under tape {other}. If the tapes were formatted again (by another program, or by a version of this plugin before 0.3.5, which could format the tape in the wrong drive), clear the catalog's listings and settings of {barcode} and {other}, and read the volume on the tape as {barcode}'s? If the cartridge loaded isn't really {barcode}, keep them.", &what),
+            ),
+            OnTape::Volume { belongs_to: None, .. } => (
+                tr("Another volume on the tape"),
+                trf("Tape {barcode} holds another LTFS volume than the catalog has for it (the catalog lists {files} files, {size}, on it). If the tape was formatted again (by another program, or by a version of this plugin before 0.3.5, which could format the tape in the wrong drive), clear the catalog's listing and settings of it, and read the volume on the tape? If the cartridge loaded isn't really {barcode}, keep them.", &what),
+            ),
+        };
+        let mut detail = Vec::new();
+        if !t.name.is_empty() {
+            detail.push(trf("Volume: {name}", &[("name", &t.name)]));
+        }
+        if let Some(when) = t.updated {
+            detail.push(trf("Last written: {date}", &[("date", &date_text(when))]));
+        }
+        let look = self.look.lock().unwrap().clone();
+        ask::ask(&self.asks, look, title, text, detail.join("\n"), vec![tr("Clear its listing"), tr("Keep it")], 1, 1) == Some(0)
+    }
+
+    /// A tape with files, overwritable and past its retention, would be
+    /// erased for a backup: whether to. Enter takes the safe answer.
+    fn ask_overwrite(&self, t: &Tape) -> Answer {
+        let what = [("barcode", &t.barcode as &dyn std::fmt::Display), ("files", &t.files), ("size", &size_text(t.bytes))];
+        let text = trf("The tapes are full. Tape {barcode} holds {files} files ({size}), and its settings let it be overwritten. Erase it and use it for this backup? Everything on it is lost.", &what);
+        let mut detail = Vec::new();
+        if !t.name.is_empty() {
+            detail.push(trf("Volume: {name}", &[("name", &t.name)]));
+        }
+        if let Some(when) = t.updated {
+            detail.push(trf("Last written: {date}", &[("date", &date_text(when))]));
+        }
+        if !t.note.is_empty() {
+            detail.push(trf("Note: {note}", &[("note", &t.note)]));
+        }
+        let look = self.look.lock().unwrap().clone();
+        match ask::ask(&self.asks, look, tr("Back up to tapes"), text, detail.join("\n"), vec![tr("Erase and use it"), tr("Use another tape"), tr("Stop the backup")], 1, 2) {
+            Some(0) => Answer::Retry,
+            Some(1) => Answer::Skip,
+            _ => Answer::Cancel,
+        }
     }
 
     fn ask_format(&self, barcode: &str) -> Answer {
@@ -612,7 +702,9 @@ impl Ui for JobUi<'_> {
         let why = match problem {
             None => "the tapes are full".to_owned(),
             Some(NewTapeProblem::NothingNew) => "no new tape showed up".to_owned(),
-            Some(NewTapeProblem::HasData(b)) => format!("{b} holds files"),
+            Some(NewTapeProblem::HasData(b)) => format!("{b} holds files that may not be erased"),
+            Some(NewTapeProblem::Closed(b)) => format!("{b} isn't appendable"),
+            Some(NewTapeProblem::NothingAfterRescan) => "the rescan found no tape that can take the backup".to_owned(),
         };
         log!("asked for a new tape ({why}; {} left to write): {a:?}", lto_scsi::log::bytes(left));
         a
@@ -620,6 +712,14 @@ impl Ui for JobUi<'_> {
     fn confirm_format(&self, barcode: &str) -> Answer {
         let a = self.plugin.ask_format(barcode);
         log!("asked whether to format {barcode}: {a:?}");
+        a
+    }
+    fn confirm_overwrite(&self, tape: &Tape) -> Answer {
+        let a = self.plugin.ask_overwrite(tape);
+        log!("asked whether to erase {} ({} files) for the backup: {a:?}", tape.barcode, tape.files);
+        if a == Answer::Cancel {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
         a
     }
     fn confirm_format_unidentified(&self, barcode: &str, drive: &str, why: &str) -> bool {
@@ -636,6 +736,11 @@ impl Ui for JobUi<'_> {
     }
     fn index_damaged(&self, w: &IndexWarning) {
         self.plugin.warn_index(w);
+    }
+    fn confirm_start_over(&self, t: &Tape, found: &OnTape) -> bool {
+        let yes = self.plugin.ask_start_over(t, found);
+        log!("asked whether to clear the listing of {} ({found:?} on it, {} files in the catalog): {}", t.barcode, t.files, if yes { "clear" } else { "keep" });
+        yes
     }
     fn confirm_delete(&self, files: u64, bytes: u64, not_same: u64) -> bool {
         let yes = self.plugin.ask_delete(files, bytes, not_same);
@@ -682,6 +787,15 @@ fn io_err(e: lto_archive::Error) -> io::Error {
         E::NotInLibrary(b) => (K::NotFound, trf("Tape {barcode} is in no library or tape drive.", &[("barcode", &b)])),
         E::NotInCatalog(b) => (K::NotFound, trf("Tape {barcode} is not in the catalog yet. Import it first: Plugins → Import tapes….", &[("barcode", &b)])),
         E::NotLtfs(b) => (K::InvalidData, trf("Tape {barcode} isn't formatted for LTFS. Format it first: Plugins → Format a tape….", &[("barcode", &b)])),
+        E::NotAppendable(b) => (K::PermissionDenied, trf("Tape {barcode} is set not to take new files: nothing was written onto it. To write onto it, tick Appendable in its settings (Plugins → Tape settings…).", &[("barcode", &b)])),
+        E::Protected { barcode, why: Protection::NotOverwritable } => (
+            K::PermissionDenied,
+            trf("Tape {barcode} holds files and isn't overwritable: nothing was erased. To erase it, tick Overwritable in its settings (Plugins → Tape settings…).", &[("barcode", &barcode)]),
+        ),
+        E::Protected { barcode, why: Protection::Retained(until) } => (
+            K::PermissionDenied,
+            trf("Tape {barcode} holds files kept until {date} (its retention): nothing was erased. To erase it sooner, shorten its retention in its settings (Plugins → Tape settings…).", &[("barcode", &barcode), ("date", &date_text(until))]),
+        ),
         E::StaleCatalog(b) => (
             K::Other,
             trf("The catalog of tape {barcode} was out of date and has been updated from the tape. Nothing was changed; check the files and try again.", &[("barcode", &b)]),
@@ -916,12 +1030,38 @@ fn tape_label(t: &Tape) -> String {
         label.push_str("  ·  ");
         label.push_str(&trf("Note: {note}", &[("note", &n)]));
     }
+    let settings = settings_text(t);
+    if !settings.is_empty() {
+        label.push_str("  ·  ");
+        label.push_str(&settings);
+    }
     let damaged = damaged_text(t);
     if !damaged.is_empty() {
         label.push_str("  ·  ⚠ ");
         label.push_str(&damaged);
     }
     label
+}
+
+/// A date, for people: `2026-12-02`.
+fn date_text(t: Time) -> String {
+    t.format()[..10].to_owned()
+}
+
+/// What a tape's settings say, when it isn't as a tape is at first
+/// (appendable, not overwritable, no retention): empty then.
+fn settings_text(t: &Tape) -> String {
+    let mut out = Vec::new();
+    if !t.appendable {
+        out.push(tr("not appendable"));
+    }
+    match t.retained_until() {
+        Some(until) if until.secs > Time::now().secs => out.push(trf("kept until {date}", &[("date", &date_text(until))])),
+        Some(_) if !t.overwritable => out.push(tr("overwritable: its retention ran out")),
+        _ if t.overwritable => out.push(tr("overwritable")),
+        _ => {}
+    }
+    out.join(", ")
 }
 
 fn field(id: &str, label: String, kind: FieldKind, value: &str) -> Field {
@@ -946,6 +1086,10 @@ fn size_text(b: u64) -> String {
         format!("{v:.1} {}", U[i])
     }
 }
+
+/// What happens when a backup's ticked tapes are full (the dialog and the
+/// form say it).
+pub(crate) const POOL_TEXT: &str = n_("When the ticked tapes are full, the backup goes on with appendable tapes with room (one outside the libraries is asked for), then with blank tapes and tapes that may be erased (overwritable, or past their retention), erased after you confirm; then a new tape is asked for. A file larger than a whole tape is left out. Without the date, a later backup of the same name goes into the same folder and replaces its files of the same name.");
 
 /// Barcodes typed in a field, separated by commas or spaces.
 fn barcodes_in(text: &str) -> Vec<String> {
@@ -983,15 +1127,26 @@ impl LtoCatalog {
         Reply::Mount(Mount { scheme: SCHEME.into(), authority: AUTHORITY.into(), folder: String::new() })
     }
 
-    fn cmd_inventory(&self) -> io::Result<Reply> {
+    /// Where every tape is: as the libraries last read their barcodes, or
+    /// (`rescan`) after they scan every slot again (INITIALIZE ELEMENT
+    /// STATUS; slow, the libraries' own scan).
+    fn cmd_inventory(&self, rescan: bool) -> io::Result<Reply> {
         let a = self.archive();
         // libraries and drives connected since are found too
         a.reopen_if_idle();
-        a.inventory(false).map_err(io_err)?;
+        if rescan {
+            a.rescan(&self.command_ui()).map_err(io_err)?;
+        } else {
+            a.inventory(false).map_err(io_err)?;
+        }
         let tapes = a.catalog.lock().unwrap().tapes().map_err(|e| io::Error::other(e.to_string()))?;
         let inside: Vec<&Tape> = tapes.iter().filter(|t| t.in_library() && !is_cleaning(&t.barcode)).collect();
         let new: Vec<&str> = inside.iter().filter(|t| t.imported.is_none()).map(|t| t.barcode.as_str()).collect();
         let mut msg = trf("Tapes in the libraries and drives: {n}.", &[("n", &inside.len())]);
+        if !rescan {
+            msg.push('\n');
+            msg.push_str(&tr("As the libraries last read the barcodes. After tapes or magazines were changed by hand, use Rescan the libraries' barcodes."));
+        }
         if !new.is_empty() {
             msg.push('\n');
             msg.push_str(&trf("Not in the catalog yet: {tapes}. Use Import tapes… to read them.", &[("tapes", &new.join(", "))]));
@@ -1091,22 +1246,49 @@ impl LtoCatalog {
         Ok(Reply::Form(Form { title: tr("Format tapes"), ok: tr("Format"), command: "format_do".into(), fields }))
     }
 
+    /// A job's own log, `logs\<job> <date> <time>.log` next to the main
+    /// log, while it lives (see [`lto_scsi::log::start_job`]). None while
+    /// the log is off, or within another job (its log goes on).
+    fn job_log(&self, job: &str) -> Option<lto_scsi::log::JobLog> {
+        if !lto_scsi::log::enabled() || lto_scsi::log::current_job().is_some() {
+            return None;
+        }
+        let dir = place::job_logs(&place::log_file(&self.data));
+        let file = lto_scsi::log::job_file(&dir, &lto_archive::dated(job));
+        log!("{job}: logged in \"{}\"", file.display());
+        match lto_scsi::log::start_job(&file) {
+            Ok(j) => {
+                log!("{}", version_and_settings(&self.data, &self.settings.lock().unwrap()));
+                log!("{job}: its own log; what else the plugin does is in \"{}\"", place::log_file(&self.data).display());
+                lto_scsi::log::prune(&dir, place::JOB_LOGS_KEPT);
+                Some(j)
+            }
+            Err(e) => {
+                log!("{job}: its log \"{}\" can't be written ({e}): it goes on here", file.display());
+                None
+            }
+        }
+    }
+
     /// Back up or archive: the dialog (the files and folders selected in a
     /// panel on disk, or its folder; the LTFS tapes in the libraries and
     /// drives, those selected in the panel ticked), then the job. Where the
     /// program can't show it, a form.
-    fn cmd_backup_form(&self, values: &Values) -> io::Result<Reply> {
+    fn cmd_backup_form(&self, values: &Values, job: &mut Option<lto_scsi::log::JobLog>) -> io::Result<Reply> {
         let chosen = chosen_tapes(values);
         let mut setup = backupwin::Setup { items: disk_selection(values), ..Default::default() };
         let a = self.archive();
         match a.inventory(false) {
             Ok(_) => {
                 let tapes = a.catalog.lock().unwrap().tapes().map_err(|e| io::Error::other(e.to_string()))?;
-                let usable: Vec<&Tape> = tapes.iter().filter(|t| t.in_library() && t.is_ltfs() && !is_cleaning(&t.barcode)).collect();
+                let usable: Vec<&Tape> = tapes.iter().filter(|t| t.in_library() && t.is_ltfs() && t.appendable && !is_cleaning(&t.barcode)).collect();
                 if usable.is_empty() {
                     setup.tapes_note = Some(tr("No LTFS tape is in a library or drive now: new tapes are asked for."));
                 }
-                setup.tapes = usable.iter().map(|t| (t.barcode.clone(), tape_label(t), chosen.contains(&t.barcode.to_uppercase()))).collect();
+                setup.tapes = usable
+                    .iter()
+                    .map(|t| backupwin::TapeChoice { barcode: t.barcode.clone(), label: tape_label(t), ticked: chosen.contains(&t.barcode.to_uppercase()), sure: a.sure_of(t) })
+                    .collect();
             }
             Err(e) => setup.tapes_note = Some(io_err(e).to_string()),
         }
@@ -1114,7 +1296,14 @@ impl LtoCatalog {
         let look = self.look.lock().unwrap().clone();
         self.say(tr("choosing what to back up…"));
         match backupwin::ask(&self.asks, look, setup.clone()) {
-            Some(Some(choice)) => self.run_backup(choice),
+            Some(Some(choice)) => {
+                // the job begins: its own log, from here
+                if job.is_none() {
+                    *job = self.job_log(if choice.archive { "archive" } else { "backup" });
+                    log!("command backup: chose {choice:?}");
+                }
+                self.run_backup(choice)
+            }
             Some(None) => {
                 log!("back up or archive: cancelled in the dialog");
                 Ok(Reply::Done)
@@ -1134,6 +1323,8 @@ impl LtoCatalog {
             field("what", tr("Options"), FieldKind::Choice(vec![choice("all", tr("All files")), choice("archive", tr("Only files with the Archive attribute"))]), "all"),
             field("clear", tr("Clear the Archive attribute of the files backed up"), FieldKind::Check, "1"),
             field("verify", tr("Check the data right after it is written: each tape's files are read back and compared with the files on disk"), FieldKind::Check, ""),
+            field("retention", tr("Keep the data on the tapes for days (0: as each tape's settings say)"), FieldKind::Text, "0"),
+            note(tr(backupwin::RETENTION_TEXT)),
             field(
                 "delete",
                 tr("Delete"),
@@ -1155,10 +1346,12 @@ impl LtoCatalog {
         if let Some(n) = &setup.tapes_note {
             fields.push(note(n.clone()));
         }
-        for (barcode, label, on) in &setup.tapes {
-            fields.push(field(&format!("tape:{barcode}"), label.clone(), FieldKind::Check, if *on { "1" } else { "" }));
+        for t in &setup.tapes {
+            // no colors in a form: said in words
+            let label = if t.sure { format!("{}  ·  {}", t.label, tr("checked since the rescan")) } else { t.label.clone() };
+            fields.push(field(&format!("tape:{}", t.barcode), label, FieldKind::Check, if t.ticked { "1" } else { "" }));
         }
-        fields.push(note(tr("When the tapes are full, a new tape is asked for; a blank one is formatted after you confirm. A file larger than a whole tape is left out. Without the date, a later backup of the same name goes into the same folder and replaces its files of the same name.")));
+        fields.push(note(tr(POOL_TEXT)));
         Reply::Form(Form { title: tr("Back up or archive"), ok: tr("Start"), command: "backup_do".into(), fields })
     }
 
@@ -1174,6 +1367,7 @@ impl LtoCatalog {
             name: values.get("name").cloned().unwrap_or_default(),
             // not in the answer: on, as the form starts
             dated: values.get("dated").is_none_or(|v| !v.is_empty()),
+            retention_days: backupwin::retention_days(values.get("retention").map(String::as_str).unwrap_or("")).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             items: form_items(values),
             tapes: values.iter().filter(|(k, v)| k.starts_with("tape:") && !v.is_empty()).map(|(k, _)| k[5..].to_uppercase()).collect(),
         };
@@ -1344,6 +1538,26 @@ impl LtoCatalog {
         }))
     }
 
+    /// A tape's settings: its note, whether it takes new files, whether
+    /// it may be overwritten, and its retention; filled in from the tape
+    /// selected in the panel.
+    fn tape_settings_form(&self, values: &Values) -> Reply {
+        let chosen = chosen_tapes(values);
+        let t = chosen.first().and_then(|b| self.archive().catalog.lock().unwrap().tape(b).ok().flatten()).unwrap_or_default();
+        let on = |b: bool| if b { "1" } else { "" };
+        let mut extra = vec![
+            field("note", tr("Note (where the tape is kept)"), FieldKind::Text, &t.note),
+            field("appendable", tr("Appendable: new files may be written onto it, until it is full"), FieldKind::Check, on(t.appendable)),
+            field("overwritable", tr("Overwritable: what it holds may be erased (Format, or reused by a backup)"), FieldKind::Check, on(t.overwritable)),
+            field("retention", tr("Retention: days its data is kept after the tape was last written (0: none); until then it isn't erased, afterwards it is overwritable by itself"), FieldKind::Text, &t.retention_days.to_string()),
+        ];
+        if let Some(until) = t.retained_until().filter(|u| u.secs > Time::now().secs) {
+            extra.push(note(trf("Its data is kept until {date}: until then it isn't erased, even when it is overwritable.", &[("date", &date_text(until))])));
+        }
+        extra.push(note(tr("A tape that isn't appendable takes nothing more: no copies or backups onto it, no deleting or renaming on it. When a backup's ticked tapes are full, it goes on with appendable tapes with room; tapes that may be erased (overwritable, or past their retention) are erased for it after you confirm.")));
+        self.one_tape_form(values, tr("Tape settings"), tr("Save"), "note_do", extra)
+    }
+
     fn cmd_note(&self, values: &Values) -> io::Result<Reply> {
         let b = typed_barcode(values, "barcode")?;
         if b.is_empty() {
@@ -1351,7 +1565,24 @@ impl LtoCatalog {
         }
         // one line of text, as the status shows it
         let note: String = values.get("note").map(|n| n.trim()).unwrap_or("").chars().map(|c| if c.is_control() { ' ' } else { c }).take(1000).collect();
-        self.archive().catalog.lock().unwrap().set_note(&b, &note).map_err(|e| io::Error::other(e.to_string()))?;
+        let on = |k: &str| values.get(k).is_some_and(|v| !v.is_empty());
+        let days = values.get("retention").map(|d| d.trim()).filter(|d| !d.is_empty()).unwrap_or("0");
+        let retention_days = match days.parse::<u32>() {
+            Ok(d) if d <= lto_catalog::MAX_RETENTION_DAYS => d,
+            _ => {
+                let shown: String = days.chars().filter(|c| !c.is_control()).take(40).collect();
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, trf("\"{days}\" isn't a retention: a whole number of days, 0 to {max}.", &[("days", &shown), ("max", &lto_catalog::MAX_RETENTION_DAYS)])));
+            }
+        };
+        // a form without the settings (an older one): they stay as they are
+        let policy = if values.contains_key("retention") { Some(Policy { appendable: on("appendable"), overwritable: on("overwritable"), retention_days }) } else { None };
+        let a = self.archive();
+        let cat = a.catalog.lock().unwrap();
+        cat.set_note(&b, &note).map_err(|e| io::Error::other(e.to_string()))?;
+        if let Some(p) = policy {
+            log!("tape {b}: settings: appendable {}, overwritable {}, retention {} days", p.appendable, p.overwritable, p.retention_days);
+            cat.set_policy(&b, p).map_err(|e| io::Error::other(e.to_string()))?;
+        }
         Ok(Reply::Done)
     }
 
@@ -1400,6 +1631,8 @@ impl LtoCatalog {
                 tr("not imported")
             };
             let note = if t.note.is_empty() { String::new() } else { format!(" — {}", t.note) };
+            let settings = settings_text(t);
+            let note = if settings.is_empty() { note } else { format!("{note} — {settings}") };
             let damaged = damaged_text(t);
             let damaged = if damaged.is_empty() { damaged } else { format!(" — ⚠ {damaged}") };
             lines.push(format!("{}  ({place}): {what}{note}{damaged}", t.barcode));
@@ -1491,6 +1724,17 @@ impl FolderPlugin for LtoCatalog {
         s
     }
 
+    /// The tapes the catalog is sure about (`Archive::sure_of`), green in
+    /// the list of tapes.
+    fn marks(&self, file: &Path, folder: &str) -> Vec<(String, ItemMark)> {
+        if !is_ours(file) || !ltfs::index::split(folder).is_empty() {
+            return Vec::new();
+        }
+        let a = self.archive();
+        let tapes = a.catalog.lock().unwrap().tapes().unwrap_or_default();
+        tapes.into_iter().filter(|t| a.sure_of(t)).map(|t| (t.barcode, ItemMark::Confirmed)).collect()
+    }
+
     fn list(&self, file: &Path, folder: &str) -> io::Result<Index> {
         // a search's results: all at once, the program browses their folders
         if let Some(found) = self.search_of(file) {
@@ -1562,6 +1806,8 @@ impl FolderPlugin for LtoCatalog {
         if !self.readable(file) {
             return Err(not_ours());
         }
+        let _job = self.job_log("copy from tapes");
+        log!("copy from tapes into \"{}\": {}", out.display(), lto_scsi::log::list(items.iter().map(|i| format!("{i:?}"))));
         let a = self.archive();
         let paths: Vec<String> = items.iter().map(|i| to_ltfs(i)).collect();
         let mut total = 0;
@@ -1585,6 +1831,10 @@ impl FolderPlugin for LtoCatalog {
         let r = a.read(&paths, &mut sink, &JobUi::polling(self, &cancelled, &poll));
         report(done.get().max(total), total.max(done.get()));
         self.show_notices();
+        match &r {
+            Ok(()) => log!("copy from tapes: done, {}", lto_scsi::log::bytes(done.get())),
+            Err(e) => log!("copy from tapes: failed: {e}"),
+        }
         r.map_err(io_err)
     }
 
@@ -1612,6 +1862,8 @@ impl FolderPlugin for LtoCatalog {
             }
             by_tape.entry(b).or_default().push((disk.clone(), p));
         }
+        let _job = self.job_log("copy onto tapes");
+        log!("copy onto tapes: {}", lto_scsi::log::list(items.iter().map(|(d, i)| format!("\"{}\" to {i:?}", d.display()))));
         let a = self.archive();
         let cancelled = AtomicBool::new(false);
         let at = Cell::new((0, 0));
@@ -1633,6 +1885,10 @@ impl FolderPlugin for LtoCatalog {
             })
         });
         self.show_notices();
+        match &r {
+            Ok(()) => log!("copy onto tapes: done"),
+            Err(e) => log!("copy onto tapes: failed: {e}"),
+        }
         r.map_err(io_err)
     }
 
@@ -1715,6 +1971,7 @@ impl FolderPlugin for LtoCatalog {
             c("open", tr("Open tape catalog")),
             c("search", tr("Search the catalog…")),
             c("inventory", tr("Inventory the libraries and drives")),
+            c("rescan", tr("Rescan the libraries' barcodes")),
             c("import", tr("Import tapes…")),
             c("status", tr("Library status")),
             c("format", tr("Format tapes…")),
@@ -1722,7 +1979,7 @@ impl FolderPlugin for LtoCatalog {
             c("verify", tr("Check tapes…")),
             c("eject", tr("Eject a tape…")),
             c("unload", tr("Unload tapes from drives")),
-            c("note", tr("Note about a tape…")),
+            c("note", tr("Tape settings…")),
             c("forget", tr("Forget a tape…")),
             c("settings", tr("Library settings…")),
         ]
@@ -1738,7 +1995,7 @@ impl FolderPlugin for LtoCatalog {
             c("format", tr("Format tape…")),
             c("verify", tr("Check tape…")),
             c("eject", tr("Eject tape…")),
-            c("note", tr("Note about tape…")),
+            c("note", tr("Tape settings…")),
             c("forget", tr("Forget tape…")),
         ])
     }
@@ -1751,6 +2008,7 @@ impl FolderPlugin for LtoCatalog {
         // long commands say what they do, and can be cancelled
         let starting = match command {
             "inventory" | "status" => Some(tr("reading the libraries' inventories…")),
+            "rescan" => Some(tr("scanning the libraries' barcodes again…")),
             "import_do" => Some(tr("importing tapes…")),
             "format_do" => Some(tr("formatting…")),
             "format" | "backup" | "verify" => Some(tr("reading the libraries' inventories…")),
@@ -1763,10 +2021,16 @@ impl FolderPlugin for LtoCatalog {
             _ => None,
         };
         let _running = starting.map(|what| self.begin(what));
+        // a job logs into a file of its own; the main log says which
+        let mut job = job_of(command, input).and_then(|j| self.job_log(j));
         log!("command {command}: {}", logged_input(input));
         let result = match command {
             "open" => Ok(Self::mount()),
-            "inventory" => self.cmd_inventory(),
+            // the dialog chooses Back up or Archive: the job's log is named then
+            "backup" => self.cmd_backup_form(input, &mut job),
+
+            "inventory" => self.cmd_inventory(false),
+            "rescan" => self.cmd_inventory(true),
             "import" => Ok(self.cmd_import_form(input)),
             "import_do" => self.cmd_import(input),
             "status" => self.cmd_status(),
@@ -1774,7 +2038,6 @@ impl FolderPlugin for LtoCatalog {
             "search" => Ok(self.search_form(input)),
             "search_do" => self.cmd_search(input),
             "format_do" => self.cmd_format(input),
-            "backup" => self.cmd_backup_form(input),
             "backup_do" => self.cmd_backup(input),
             "verify" => self.cmd_verify_form(input),
             "verify_do" => self.cmd_verify(input),
@@ -1792,11 +2055,7 @@ impl FolderPlugin for LtoCatalog {
                 a.inventory(false).map_err(io_err)?;
                 Ok(Reply::Done)
             }
-            "note" => {
-                let chosen = chosen_tapes(input);
-                let current = chosen.first().and_then(|b| self.archive().catalog.lock().unwrap().tape(b).ok().flatten()).map(|t| t.note).unwrap_or_default();
-                Ok(self.one_tape_form(input, tr("Note about a tape"), tr("Save"), "note_do", vec![field("note", tr("Note (where the tape is kept)"), FieldKind::Text, &current)]))
-            }
+            "note" => Ok(self.tape_settings_form(input)),
             "note_do" => self.cmd_note(input),
             "forget" => Ok(self.one_tape_form(
                 input,
@@ -1828,6 +2087,15 @@ impl FolderPlugin for LtoCatalog {
             Err(e) => log!("command {command}: failed ({:?}): {e}", e.kind()),
         }
         lto_scsi::log::flush_counts();
+        if let Some(j) = job.take() {
+            let file = j.path().to_owned();
+            drop(j);
+            let how = match &result {
+                Ok(_) => "done".to_owned(),
+                Err(e) => format!("failed: {e}"),
+            };
+            log!("command {command}: {how}; its log: \"{}\"", file.display());
+        }
         result
     }
 }

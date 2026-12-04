@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use lto_archive::{Answer, Archive, ReadSink, Ui};
+use lto_archive::{Answer, Archive, OnTape, ReadSink, Ui};
 use lto_catalog::place::{self, Settings};
 use lto_catalog::{Catalog, Tape};
 use lto_scsi::site::{Ejected, Holds, Places};
@@ -37,6 +37,15 @@ tapes and the catalog:
   ls <barcode>[\\path]        a folder, from the catalog
   search <text>              files whose name contains <text>, on all tapes
   note <barcode> <text>      a note about a tape (where it is kept)
+  tape <barcode>... [--appendable yes|no] [--overwritable yes|no] [--retention <days>]
+                             a tape's settings (without options: shown). Appendable: new files
+                             may be written onto it until it is full (no: nothing on it changes
+                             any more). Overwritable: its files may be erased (format, or reused
+                             by a backup after asking). Retention: days its data is kept after
+                             the tape was last written (0: none): until then it isn't erased,
+                             whatever overwritable says; once it runs out, the tape is
+                             overwritable by itself. A new tape is appendable, not
+                             overwritable, without retention
   forget <barcode>           take a tape out of the catalog
 
 files:
@@ -49,9 +58,14 @@ files:
   verify <barcode>...        read every file of the tapes, to find what can't be read
                              (nothing is written; a tape read without a fault is no longer
                              noted as damaged)
-  backup <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both]
+  backup <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--retention <days>]
                              back up a folder into \"Backup <date> <time>\\<folder>\" on the tapes
-                             (in barcode order, then new ones asked for); --archive-only: only
+                             (in barcode order; when they are full, appendable tapes of the
+                             catalog with room, a tape outside the library asked for; then blank
+                             or overwritable ones, or past their retention, erased after asking;
+                             then new ones asked for); --retention <days>: each tape written
+                             keeps its data at least that long (a longer retention it has
+                             stays), then is overwritable by itself; --archive-only: only
                              files with the Archive attribute; --keep-archive: don't clear it;
                              --index: the index written every 100 GB goes to the end of the data
                              only (data), or into the index partition too (both); default: as in
@@ -61,7 +75,7 @@ files:
                              as in the plugin's Library settings, else 256); --name <name>: the
                              folder on the tapes instead of Backup / Archive; --no-date: without
                              the date and time
-  archive <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--keep-source]
+  archive <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--retention <days>] [--keep-source]
                              as backup --check, into \"Archive <date> <time>\\<folder>\", then
                              DELETES from disk the files found the same on the tapes (after you
                              confirm; --yes: without asking), and the folders left empty;
@@ -80,7 +94,9 @@ options:
                      installed in (plugins\\ltocatalog, or next to rustysalamander.exe).
   --catalog <file>   this catalog instead
   --log <file>       write the detailed log there (default: ltocat.log in the plugin's data
-                     folder, unless the log is turned off in the plugin's Library settings)
+                     folder, unless the log is turned off in the plugin's Library settings);
+                     a job (backup, archive, verify, format, import, get, put) logs into a
+                     file of its own in the folder logs next to it
   --changer <list>   changers, comma-separated: \\\\.\\Changer0 or scsi:<port>:<bus>:<target>:<lun>
                      (default: every one found)
   --drives <list>    tape drives, comma-separated: \\\\.\\Tape0,\\\\.\\Tape1 (default: all)
@@ -107,6 +123,9 @@ struct Opts {
     sim_drives: usize,
     yes: bool,
     rescan: bool,
+    appendable: Option<bool>,
+    overwritable: Option<bool>,
+    retention: Option<u32>,
     name: String,
     archive_only: bool,
     keep_archive: bool,
@@ -118,6 +137,36 @@ struct Opts {
     read_ahead_mb: Option<u64>,
     log: Option<PathBuf>,
     args: Vec<String>,
+}
+
+/// `yes` or `no` (also on/off, true/false, 1/0).
+fn yes_no(what: &str, v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "yes" | "y" | "on" | "true" | "1" => Ok(true),
+        "no" | "n" | "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("{what} is yes or no, not {v}")),
+    }
+}
+
+/// What a tape's settings say, when they aren't a new tape's (appendable,
+/// not overwritable, no retention): empty then.
+fn settings_text(t: &Tape) -> String {
+    let mut out = Vec::new();
+    if !t.appendable {
+        out.push("not appendable".to_owned());
+    }
+    if t.overwritable {
+        out.push("overwritable".to_owned());
+    }
+    if t.retention_days > 0 {
+        let until = match t.retained_until() {
+            Some(u) if u.secs > Time::now().secs => format!(": kept until {}", &u.format()[..10]),
+            Some(_) => ": run out, so overwritable".to_owned(),
+            None => String::new(),
+        };
+        out.push(format!("retention {} days{until}", t.retention_days));
+    }
+    out.join(", ")
 }
 
 /// A comma- or semicolon-separated list.
@@ -135,6 +184,9 @@ fn parse() -> Result<Opts, String> {
         sim_drives: 0,
         yes: false,
         rescan: false,
+        appendable: None,
+        overwritable: None,
+        retention: None,
         name: String::new(),
         archive_only: false,
         keep_archive: false,
@@ -162,6 +214,15 @@ fn parse() -> Result<Opts, String> {
             "--name" => o.name = val("--name")?,
             "--yes" | "-y" => o.yes = true,
             "--rescan" => o.rescan = true,
+            "--appendable" => o.appendable = Some(yes_no("--appendable", &val("--appendable")?)?),
+            "--overwritable" => o.overwritable = Some(yes_no("--overwritable", &val("--overwritable")?)?),
+            "--retention" => {
+                let d: u32 = val("--retention")?.parse().map_err(|_| "--retention needs a number of days")?;
+                if d > lto_catalog::MAX_RETENTION_DAYS {
+                    return Err(format!("--retention is at most {} days", lto_catalog::MAX_RETENTION_DAYS));
+                }
+                o.retention = Some(d);
+            }
             "--archive-only" => o.archive_only = true,
             "--keep-archive" => o.keep_archive = true,
             "--check" => o.check = true,
@@ -298,6 +359,7 @@ impl Ui for Console {
             S::Reading(b, p) => format!("{b}: reading {p}"),
             S::Writing(b, p) => format!("{b}: writing {p}"),
             S::WritingIndex(b) => format!("{b}: writing its index"),
+            S::Rescanning => "scanning the libraries' barcodes again".to_owned(),
             S::Backup { tape, files, bytes, speed } => format!(
                 "{tape}: backing up, {} of {} files, {} of {}{}",
                 files.0,
@@ -348,13 +410,18 @@ impl Ui for Console {
     fn new_tape(&self, left: u64, places: &Places, problem: Option<lto_archive::NewTapeProblem>) -> Answer {
         match problem {
             Some(lto_archive::NewTapeProblem::NothingNew) => println!("No new tape showed up."),
-            Some(lto_archive::NewTapeProblem::HasData(b)) => println!("Tape {b} has files on it, so it isn't used. Take it out."),
+            Some(lto_archive::NewTapeProblem::HasData(b)) => println!("Tape {b} has files on it that may not be erased, so it isn't used. Take it out (or make it overwritable: ltocat tape {b} --overwritable yes)."),
+            Some(lto_archive::NewTapeProblem::Closed(b)) => println!("Tape {b} is set not to take new files (not appendable), so it isn't used. Take it out."),
+            Some(lto_archive::NewTapeProblem::NothingAfterRescan) => println!("The libraries were scanned again, but none of their tapes can take the backup."),
             None => {}
         }
         let wher = if places.libraries.is_empty() { "into a drive".to_owned() } else { format!("into the mail slot of {}", places.libraries.join(" or ")) };
-        let a = ask(&format!("The tapes are full; {} is still to back up. Put a new tape {wher} (a blank one is formatted after asking), then press Enter (q to stop):", size(left)));
+        let rescan = if places.libraries.is_empty() { "" } else { "r to scan the libraries again after changing a magazine, " };
+        let a = ask(&format!("The tapes are full; {} is still to back up. Put a new tape {wher} (a blank one is formatted after asking), then press Enter ({rescan}q to stop):", size(left)));
         if a.eq_ignore_ascii_case("q") {
             Answer::Cancel
+        } else if a.eq_ignore_ascii_case("r") && !places.libraries.is_empty() {
+            Answer::Rescan
         } else {
             Answer::Retry
         }
@@ -393,6 +460,30 @@ impl Ui for Console {
         } else {
             Answer::Skip
         }
+    }
+    fn confirm_overwrite(&self, t: &Tape) -> Answer {
+        println!("The tapes are full. Tape {} holds {} files ({}), and its settings let it be overwritten.", t.barcode, t.files, size(t.bytes));
+        let a = ask("Type its barcode to ERASE it and use it for this backup, s for another tape, q to stop:");
+        if a.eq_ignore_ascii_case(&t.barcode) {
+            Answer::Retry
+        } else if a.eq_ignore_ascii_case("q") {
+            Answer::Cancel
+        } else {
+            Answer::Skip
+        }
+    }
+    fn confirm_start_over(&self, t: &Tape, found: &OnTape) -> bool {
+        match found {
+            OnTape::Nothing => println!("Tape {} isn't formatted for LTFS, but the catalog still lists {} files ({}) on it.", t.barcode, t.files, size(t.bytes)),
+            OnTape::Volume { uuid, belongs_to: Some(o) } => println!("The cartridge loaded as {} says it is {}, but it holds the volume {uuid}, which the catalog has under tape {o}.", t.barcode, t.barcode),
+            OnTape::Volume { uuid, belongs_to: None } => {
+                println!("Tape {} holds the volume {uuid}, but the catalog has another one for it ({} files, {}).", t.barcode, t.files, size(t.bytes))
+            }
+        }
+        println!("If the tape was erased or formatted again (by something else, or by a version of this plugin before 0.3.5), the catalog's listing and settings of it (and of the other tape) can be cleared, and the volume on it read in.");
+        let yes = ask(&format!("Type {} to clear them, anything else to keep them:", t.barcode)).eq_ignore_ascii_case(&t.barcode);
+        lto_scsi::log!("asked whether to clear the listing of {}: {}", t.barcode, if yes { "clear" } else { "keep" });
+        yes
     }
     fn confirm_format_unidentified(&self, barcode: &str, drive: &str, why: &str) -> bool {
         println!("The cartridge in drive {drive} can't be shown to be tape {barcode}: {why}.");
@@ -472,6 +563,10 @@ fn print_tapes(tapes: &[Tape]) {
         };
         let note = if t.note.is_empty() { String::new() } else { format!(" / {}", t.note) };
         println!("{:<10} {:<12} {:>8} {:>10} {:>10} {:>5}  {kind}{note}", t.barcode, wh, t.files, size(t.bytes), free, t.generation);
+        let settings = settings_text(t);
+        if !settings.is_empty() {
+            println!("           {settings}");
+        }
         if !t.condition.is_empty() {
             let when = t.condition_time.map(|c| format!(" (noted {})", &c.format()[..10])).unwrap_or_default();
             println!("           DAMAGED{when}: {}", t.condition.iter().map(|c| c.text()).collect::<Vec<_>>().join("; "));
@@ -719,6 +814,36 @@ fn run(o: &Opts) -> Result<(), String> {
             let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
             c.set_note(&o.args[1], &o.args[2..].join(" ")).map_err(|e| e.to_string())
         }
+        "tape" => {
+            need(o, 1, "tape <barcode>... [--appendable yes|no] [--overwritable yes|no] [--retention <days>]")?;
+            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            for b in &o.args[1..] {
+                let b = b.to_uppercase();
+                if b.is_empty() || b.len() > 16 || !b.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err(format!("{b} isn't a barcode (letters A-Z and digits, at most 16)"));
+                }
+                let t = c.tape(&b).map_err(|e| e.to_string())?.unwrap_or_else(|| Tape { barcode: b.clone(), ..Tape::default() });
+                let old = t.policy();
+                let new = lto_catalog::Policy { appendable: o.appendable.unwrap_or(old.appendable), overwritable: o.overwritable.unwrap_or(old.overwritable), retention_days: o.retention.unwrap_or(old.retention_days) };
+                if new != old {
+                    c.set_policy(&b, new).map_err(|e| e.to_string())?;
+                }
+                let t = c.tape(&b).map_err(|e| e.to_string())?.unwrap_or(t);
+                let protection = match t.may_overwrite(Time::now()) {
+                    Ok(()) if t.files == 0 => "nothing on it to keep".to_owned(),
+                    Ok(()) => "its files may be erased".to_owned(),
+                    Err(lto_catalog::Protection::NotOverwritable) => "its files aren't erased (not overwritable)".to_owned(),
+                    Err(lto_catalog::Protection::Retained(u)) => format!("its files are kept until {}", &u.format()[..10]),
+                };
+                println!(
+                    "{b}: appendable {}, overwritable {}, retention {} days; {protection}",
+                    if t.appendable { "yes" } else { "no" },
+                    if t.overwritable { "yes" } else { "no" },
+                    t.retention_days
+                );
+            }
+            Ok(())
+        }
         "forget" => {
             need(o, 1, "forget <barcode>")?;
             let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
@@ -795,9 +920,9 @@ fn run(o: &Opts) -> Result<(), String> {
         "backup" | "archive" => {
             let archiving = cmd == "archive";
             if archiving {
-                need(o, 1, "archive <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--keep-source]")?;
+                need(o, 1, "archive <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--retention <days>] [--keep-source]")?;
             } else {
-                need(o, 1, "backup <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--check]")?;
+                need(o, 1, "backup <folder> [<barcode>...] [--archive-only] [--keep-archive] [--index data|both] [--retention <days>] [--check]")?;
             }
             let src = PathBuf::from(&o.args[1]);
             let tapes: Vec<String> = o.args[2..].iter().map(|b| b.to_uppercase()).collect();
@@ -821,6 +946,7 @@ fn run(o: &Opts) -> Result<(), String> {
                 delete: if delete { lto_archive::DeleteSource::Auto } else { lto_archive::DeleteSource::Keep },
                 // a name without the date is meant to be backed up into again
                 replace: o.no_date,
+                retention_days: o.retention.unwrap_or(0),
             };
             let a = archive(o)?;
             let r = a.backup(&src, &set, &tapes, opts, &Console);
@@ -935,6 +1061,31 @@ fn run(o: &Opts) -> Result<(), String> {
     }
 }
 
+/// A job's own log (a backup, an archive, a check, a format, an import, a
+/// copy), `logs\ltocat <command> <date> <time>.log` next to the main log
+/// `main`, while it lives; the main log says where. Other commands log into
+/// the main log.
+fn job_log(main: &Path, command: &str, command_line: &str) -> Option<lto_scsi::log::JobLog> {
+    if !matches!(command, "backup" | "archive" | "verify" | "format" | "import" | "get" | "put") {
+        return None;
+    }
+    let dir = place::job_logs(main);
+    let file = lto_scsi::log::job_file(&dir, &lto_archive::dated(&format!("ltocat {command}")));
+    lto_scsi::log!("{command}: logged in \"{}\"", file.display());
+    match lto_scsi::log::start_job(&file) {
+        Ok(j) => {
+            lto_scsi::log!("{command_line}");
+            lto_scsi::log!("{command}: its own log; the rest is in \"{}\"", main.display());
+            lto_scsi::log::prune(&dir, place::JOB_LOGS_KEPT);
+            Some(j)
+        }
+        Err(e) => {
+            lto_scsi::log!("{command}: its log can't be written ({e}): it goes on here");
+            None
+        }
+    }
+}
+
 fn main() {
     let o = match parse() {
         Ok(o) => o,
@@ -943,29 +1094,42 @@ fn main() {
             std::process::exit(EXIT_USAGE);
         }
     };
+    let command_line = format!(
+        "ltocat {}: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::args().skip(1).map(|a| if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a }).collect::<Vec<_>>().join(" ")
+    );
+    let mut job = None;
     if let Some(file) = &o.log {
         match lto_scsi::log::open(file) {
-            Ok(()) => lto_scsi::log!(
-                "ltocat {}: {}",
-                env!("CARGO_PKG_VERSION"),
-                std::env::args().skip(1).map(|a| if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a }).collect::<Vec<_>>().join(" ")
-            ),
+            Ok(()) => {
+                lto_scsi::log!("{command_line}");
+                job = o.args.first().and_then(|c| job_log(file, c, &command_line));
+            }
             Err(e) => eprintln!("ltocat: the log {} can't be written: {e}", file.display()),
         }
     }
     let r = run(&o);
     lto_scsi::log::flush_counts();
+    let why = std::mem::take(&mut *INCOMPLETE.lock().unwrap()).join("; ");
+    let outcome = match &r {
+        Err(m) => format!("ltocat failed: {m}"),
+        Ok(()) if !why.is_empty() => format!("ltocat done, NOT complete: {why}"),
+        Ok(()) => "ltocat done".to_owned(),
+    };
+    // in the job's log, then in the main one with where the job's is
+    lto_scsi::log!("{outcome}");
+    if let Some(j) = job.take() {
+        let file = j.path().to_owned();
+        drop(j);
+        lto_scsi::log!("{outcome}; its log: \"{}\"", file.display());
+    }
     if let Err(m) = r {
-        lto_scsi::log!("ltocat failed: {m}");
         eprintln!("ltocat: {m}");
         std::process::exit(EXIT_FAILED);
     }
-    let why = std::mem::take(&mut *INCOMPLETE.lock().unwrap());
     if !why.is_empty() {
-        let why = why.join("; ");
-        lto_scsi::log!("ltocat done, NOT complete: {why}");
         eprintln!("ltocat: not complete: {why}");
         std::process::exit(EXIT_INCOMPLETE);
     }
-    lto_scsi::log!("ltocat done");
 }

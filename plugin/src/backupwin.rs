@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use lto_archive::{BackupOptions, DeleteSource, InterimIndex};
-use sal_plugin_api::{tr, trf, Values};
+use sal_plugin_api::{n_, tr, trf, Values};
 use sal_window::egui::{self, RichText, ViewportCommand};
 use sal_window::{Content, Windows};
+
+/// What a job's retention does (the dialog and the form say it).
+pub(crate) const RETENTION_TEXT: &str = n_("Each tape written keeps its data at least this long (a longer retention it has stays): it isn't erased until then, and becomes overwritable by itself afterwards.");
 
 /// The window's width, in points.
 pub const WIDTH: f32 = 640.0;
@@ -54,6 +57,23 @@ pub fn target(top: &str, items: &[PathBuf]) -> String {
     }
 }
 
+/// The retention typed (days the data written is kept), checked: a whole
+/// number, 0 to [`lto_catalog::MAX_RETENTION_DAYS`]; empty is 0. Why not,
+/// for people.
+pub fn retention_days(text: &str) -> Result<u32, String> {
+    let days = text.trim();
+    if days.is_empty() {
+        return Ok(0);
+    }
+    match days.parse::<u32>() {
+        Ok(d) if d <= lto_catalog::MAX_RETENTION_DAYS => Ok(d),
+        _ => {
+            let shown: String = days.chars().filter(|c| !c.is_control()).take(20).collect();
+            Err(trf("\"{days}\" isn't a retention: a whole number of days, 0 to {max}.", &[("days", &shown), ("max", &lto_catalog::MAX_RETENTION_DAYS)]))
+        }
+    }
+}
+
 /// How an archive deletes the files from disk once they are on the tapes.
 /// Either way only those read back the same go: an archive always checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +103,31 @@ impl DeleteMode {
     }
 }
 
+/// A tape offered in the dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeChoice {
+    pub barcode: String,
+    pub label: String,
+    pub ticked: bool,
+    /// The catalog is sure about it (`Archive::sure_of`): shown green.
+    pub sure: bool,
+}
+
+/// The tint behind a tape the catalog is sure about: the green of the
+/// panels (only stronger, on the dialog's plainer background).
+pub(crate) fn sure_fill(dark: bool) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(60, 180, 90, if dark { 40 } else { 48 })
+}
+
+/// What a green tape means.
+pub(crate) const SURE_TEXT: &str = n_("Green: the libraries' barcodes were rescanned, and when the tape was last loaded it held just what the catalog has for it; it hasn't left the library since.");
+
 /// What the dialog was given: the files and folders (those selected in the
 /// panel, or its folder), and the tapes.
 #[derive(Debug, Clone, Default)]
 pub struct Setup {
     pub items: Vec<PathBuf>,
-    /// (barcode, label, ticked)
-    pub tapes: Vec<(String, String, bool)>,
+    pub tapes: Vec<TapeChoice>,
     /// Why no tape is listed (none in a library, or the error reading them).
     pub tapes_note: Option<String>,
 }
@@ -106,6 +144,9 @@ pub struct Choice {
     pub name: String,
     /// The date and time appended to it.
     pub dated: bool,
+    /// Days the data written is kept on each tape (0: as the tapes'
+    /// settings say).
+    pub retention_days: u32,
     pub items: Vec<PathBuf>,
     pub tapes: Vec<String>,
 }
@@ -120,7 +161,7 @@ impl Choice {
         };
         let verify = self.verify || self.archive;
         // a name without the date is meant to be backed up into again
-        BackupOptions { archive_only: self.archive_only, clear_archive: self.clear, interim_index, verify, delete, read_ahead, replace: !self.dated }
+        BackupOptions { archive_only: self.archive_only, clear_archive: self.clear, interim_index, verify, delete, read_ahead, replace: !self.dated, retention_days: self.retention_days }
     }
 }
 
@@ -136,8 +177,10 @@ struct BackupWin {
     name: String,
     name_edited: bool,
     dated: bool,
+    /// The retention, as typed (days).
+    retention: String,
     items: Vec<(PathBuf, bool, bool)>,
-    tapes: Vec<(String, String, bool)>,
+    tapes: Vec<TapeChoice>,
     tapes_note: Option<String>,
     /// Why Start can't start yet.
     error: Option<String>,
@@ -162,6 +205,7 @@ impl BackupWin {
             name: default_name(false).into(),
             name_edited: false,
             dated: true,
+            retention: "0".into(),
             items: setup.items.into_iter().map(|p| (p.clone(), true, p.is_dir())).collect(),
             tapes: setup.tapes,
             tapes_note: setup.tapes_note,
@@ -186,6 +230,7 @@ impl BackupWin {
             return Err(tr("Tick at least one file or folder, or add one with Browse…"));
         }
         folder_name(&self.name, self.archive)?;
+        let retention_days = retention_days(&self.retention)?;
         Ok(Choice {
             archive: self.archive,
             archive_only: self.archive_only,
@@ -194,8 +239,9 @@ impl BackupWin {
             delete: self.delete,
             name: self.name.clone(),
             dated: self.dated,
+            retention_days,
             items,
-            tapes: self.tapes.iter().filter(|(_, _, on)| *on).map(|(b, _, _)| b.clone()).collect(),
+            tapes: self.tapes.iter().filter(|t| t.ticked).map(|t| t.barcode.clone()).collect(),
         })
     }
 
@@ -310,6 +356,14 @@ impl Content for BackupWin {
                             self.verify = true;
                         }
                         ui.add_enabled(!forced, egui::Checkbox::new(&mut self.verify, tr("Check the data right after it is written: each tape's files are read back and compared with the files on disk")));
+                        ui.add_space(GAP_SMALL);
+                        ui.horizontal(|ui| {
+                            ui.label(tr("Keep the data on the tapes for"));
+                            if ui.add(sal_ui::layout::text_field(&mut self.retention).desired_width(60.0)).on_hover_text(tr(RETENTION_TEXT)).changed() {
+                                self.error = None;
+                            }
+                            ui.label(tr("days (0: as each tape's settings say)")).on_hover_text(tr(RETENTION_TEXT));
+                        });
                     });
                     section(ui, &tr("Delete"), |ui| {
                         ui.add_enabled_ui(self.archive, |ui| {
@@ -344,14 +398,21 @@ impl Content for BackupWin {
                         }
                         if !self.tapes.is_empty() {
                             egui::ScrollArea::vertical().id_salt("tapes").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
-                                for (_, label, on) in &mut self.tapes {
-                                    ui.checkbox(on, label.as_str());
+                                for t in &mut self.tapes {
+                                    if t.sure {
+                                        egui::Frame::none().fill(sure_fill(ui.visuals().dark_mode)).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.checkbox(&mut t.ticked, t.label.as_str()).on_hover_text(tr(SURE_TEXT));
+                                        });
+                                    } else {
+                                        ui.checkbox(&mut t.ticked, t.label.as_str());
+                                    }
                                 }
                             });
                         }
                     });
                     ui.add_space(GAP_SMALL);
-                    ui.label(RichText::new(tr("When the tapes are full, a new tape is asked for; a blank one is formatted after you confirm. A file larger than a whole tape is left out. Without the date, a later backup of the same name goes into the same folder and replaces its files of the same name.")).weak());
+                    ui.label(RichText::new(tr(crate::POOL_TEXT)).weak());
                 }));
                 if let Some(e) = &self.error {
                     ui.add_space(GAP_SMALL);
@@ -468,7 +529,8 @@ mod tests {
 
     fn win(items: Vec<PathBuf>) -> (BackupWin, Receiver<Option<Choice>>) {
         let (tx, rx) = channel();
-        let setup = Setup { items, tapes: vec![("LTO001L5".into(), "LTO001L5 (free 1.4 TB)".into(), true), ("LTO002L5".into(), "LTO002L5".into(), false)], tapes_note: None };
+        let tape = |b: &str, label: &str, ticked: bool, sure: bool| TapeChoice { barcode: b.into(), label: label.into(), ticked, sure };
+        let setup = Setup { items, tapes: vec![tape("LTO001L5", "LTO001L5 (free 1.4 TB)", true, true), tape("LTO002L5", "LTO002L5", false, false)], tapes_note: None };
         (BackupWin::new("Back up or archive".into(), setup, tx), rx)
     }
 
@@ -483,9 +545,10 @@ mod tests {
     /// files whatever the delete choice says.
     #[test]
     fn the_options_follow_the_choice() {
-        let c = Choice { archive: true, archive_only: false, clear: true, verify: false, delete: DeleteMode::AutoChecked, name: String::new(), dated: true, items: vec![], tapes: vec![] };
+        let c = Choice { archive: true, archive_only: false, clear: true, verify: false, delete: DeleteMode::AutoChecked, name: String::new(), dated: true, retention_days: 0, items: vec![], tapes: vec![] };
         let o = c.options(InterimIndex::DataPartition, 0);
-        assert!(o.verify && o.delete == DeleteSource::Auto);
+        assert!(o.verify && o.delete == DeleteSource::Auto && o.retention_days == 0);
+        assert_eq!(Choice { retention_days: 365, ..c.clone() }.options(InterimIndex::DataPartition, 0).retention_days, 365);
         let o = Choice { delete: DeleteMode::Ask, ..c.clone() }.options(InterimIndex::DataPartition, 0);
         assert!(o.verify && o.delete == DeleteSource::Ask);
         assert_eq!(DeleteMode::from_key("auto"), DeleteMode::AutoChecked, "deleting unchecked is gone");
@@ -523,6 +586,28 @@ mod tests {
         assert_eq!(c.tapes, ["LTO001L5"]);
         assert!(c.archive && c.verify, "deleting once checked checks: {c:?}");
         assert_eq!((c.name.as_str(), c.dated), ("Archive", true), "the name followed Archive");
+        assert_eq!(c.retention_days, 0);
+    }
+
+    /// The retention typed: days, empty is none, nonsense refused (and
+    /// Start with it says why and stays open).
+    #[test]
+    fn the_retention_is_checked() {
+        assert_eq!(retention_days(" 30 "), Ok(30));
+        assert_eq!(retention_days(""), Ok(0));
+        for bad in ["-1", "x", "1.5", "36501"] {
+            assert!(retention_days(bad).is_err(), "{bad}");
+        }
+        let ctx = egui::Context::default();
+        let (mut w, rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        w.retention = "lots".into();
+        let (open, _) = frame(&mut w, &ctx, enter());
+        assert!(open && w.error.as_deref().is_some_and(|e| e.contains("lots")));
+        w.retention = "90".into();
+        let (open, _) = frame(&mut w, &ctx, enter());
+        assert!(!open);
+        assert_eq!(rx.recv().unwrap().expect("started").retention_days, 90);
     }
 
     /// Names for the folder on the tapes: empty is Backup or Archive, `\\`
