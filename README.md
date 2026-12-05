@@ -3,7 +3,7 @@
 A RustySalamander plugin for LTFS tapes in LTO tape libraries and standalone LTO drives. It is written for an IBM TS3100 (SAS) with two LTO-5 drives, and works with any SCSI medium changer, several of them, and drives without one.
 
 - **Back up and archive** folders and files onto tapes, checked after writing; an archive deletes what is safely on the tapes. See [Backing up and archiving](#backing-up-and-archiving).
-- **Browse every tape offline.** A catalog (SQLite) keeps what each tape's LTFS volume holds. Plugins → *Open tape catalog* shows the tapes by barcode, and you can browse them without loading any.
+- **Browse every tape offline.** A catalog (SQLite) keeps what each tape's LTFS volume holds. Plugins → *Open tape catalog* shows the tapes by barcode, and you can browse them without loading any. The catalog opens, and is searched, while a backup, check, format or import runs (RustySalamander 0.9.20 or later; before, the plugin's commands wait for the job).
 - **The robot loads tapes by itself.** Copying from a tape (F5, F3, dragging out) or onto one has the library load it into a free drive. With two drives, two tapes are used at once. Files are read in the order they lie on the tape.
 - **Standalone drives too.** A drive outside any library is used for tapes you put in by hand; the plugin recognises which tape it is. See [Libraries and standalone drives](#libraries-and-standalone-drives).
 - **Search the catalog** by a part of a name or a mask (`*.mkv`), on every tape or one; copy what is found straight out of the results.

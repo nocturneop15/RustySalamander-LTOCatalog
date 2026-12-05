@@ -409,6 +409,15 @@ fn a_command_reports_its_steps_and_cancels() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     assert!(seen.contains("getting it into a drive"), "{seen}");
+    // meanwhile the catalog opens and is searched; the job's step and its
+    // Cancel stay the job's
+    assert_eq!(p.alongside(), ["open", "search", "search_do"]);
+    assert!(matches!(p.run("open", &Values::new()).unwrap(), Reply::Mount(_)));
+    assert!(!p.list(&root(), "").unwrap().items.is_empty(), "the tapes are listed");
+    assert!(matches!(p.run("search", &Values::new()).unwrap(), Reply::Form(f) if f.command == "search_do"));
+    assert!(matches!(p.run("search_do", &vals(&[("text", "nowhere")])).unwrap(), Reply::Message(_)));
+    let a = p.activity(Path::new(""));
+    assert!(a.running && a.text == seen, "{a:?}");
     p.stop(Path::new(""));
     assert!(p.activity(Path::new("")).text.contains("cancelling"));
     RELEASE.store(true, Ordering::Relaxed);

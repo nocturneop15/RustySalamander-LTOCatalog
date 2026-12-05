@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3-alpha (2026-12-05)
+
+- **The catalog opens while a tape job runs:** *Open tape catalog*, *Search the catalog…* and the search itself are offered while a backup, check, format, import or another tape command is running, and the tapes can be browsed meanwhile; the job's progress and its Cancel in the status bar stay the job's. Before, every command of the plugin waited until the job was done. **Needs RustySalamander 0.9.20** (plugin interface 11); older versions don't load this version of the plugin.
+
 ## 0.5.2-alpha (2026-12-04)
 
 - **Tape settings** (*Plugins → Tape settings…*, was *Note about a tape…*, also on tapes' context menu; `ltocat tape <barcode>... [--appendable yes|no] [--overwritable yes|no] [--retention <days>]`): with the note, each tape is

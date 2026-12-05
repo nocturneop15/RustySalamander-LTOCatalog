@@ -248,6 +248,10 @@ fn logged_input(input: &Values) -> String {
         .join(", ")
 }
 
+/// The commands that run while another (a tape job) does: they read only
+/// the catalog, never a tape or a library ([`FolderPlugin::alongside`]).
+const ALONGSIDE: [&str; 3] = ["open", "search", "search_do"];
+
 fn open_archive(data: &Path, s: &Settings) -> Result<Archive, String> {
     let path = s.catalog_path(data);
     if let Some(d) = path.parent() {
@@ -1965,6 +1969,12 @@ impl FolderPlugin for LtoCatalog {
         }
     }
 
+    /// Opening the catalog and searching it run while a tape job does
+    /// ([`ALONGSIDE`]).
+    fn alongside(&self) -> Vec<String> {
+        ALONGSIDE.iter().map(|&c| c.to_owned()).collect()
+    }
+
     fn commands(&self) -> Vec<Command> {
         let c = |id: &str, label: String| Command { id: id.into(), label };
         vec![
@@ -2005,8 +2015,11 @@ impl FolderPlugin for LtoCatalog {
         if input.contains_key("theme") {
             *self.look.lock().unwrap() = input.clone();
         }
-        // long commands say what they do, and can be cancelled
+        // long commands say what they do, and can be cancelled; those run
+        // alongside them leave that, and the drives' notices, to them
+        let alongside = ALONGSIDE.contains(&command);
         let starting = match command {
+            _ if alongside => None,
             "inventory" | "status" => Some(tr("reading the libraries' inventories…")),
             "rescan" => Some(tr("scanning the libraries' barcodes again…")),
             "import_do" => Some(tr("importing tapes…")),
@@ -2014,7 +2027,6 @@ impl FolderPlugin for LtoCatalog {
             "format" | "backup" | "verify" => Some(tr("reading the libraries' inventories…")),
             "backup_do" => Some(tr("backing up…")),
             "verify_do" => Some(tr("checking tapes…")),
-            "search_do" => Some(tr("searching the catalog…")),
             "eject_do" => Some(tr("ejecting the tape…")),
             "unload" => Some(tr("putting the tapes back…")),
             "settings_do" => Some(tr("opening the catalog and the devices…")),
@@ -2070,7 +2082,7 @@ impl FolderPlugin for LtoCatalog {
             other => Err(io::Error::new(io::ErrorKind::Unsupported, format!("unknown command \"{other}\""))),
         };
         // what the drives reported goes with what the command says
-        let notices = self.notices_text();
+        let notices = if alongside { String::new() } else { self.notices_text() };
         let result = match result {
             _ if notices.is_empty() => result,
             Ok(Reply::Message(m)) => Ok(Reply::Message(format!("{m}\n\n{notices}"))),
