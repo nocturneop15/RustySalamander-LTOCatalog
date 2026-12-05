@@ -1138,8 +1138,10 @@ impl LtoCatalog {
         let a = self.archive();
         // libraries and drives connected since are found too
         a.reopen_if_idle();
+        let mut unscanned = Vec::new();
         if rescan {
             a.rescan(&self.command_ui()).map_err(io_err)?;
+            unscanned = a.site().map(|s| s.unscanned()).unwrap_or_default();
         } else {
             a.inventory(false).map_err(io_err)?;
         }
@@ -1150,6 +1152,10 @@ impl LtoCatalog {
         if !rescan {
             msg.push('\n');
             msg.push_str(&tr("As the libraries last read the barcodes. After tapes or magazines were changed by hand, use Rescan the libraries' barcodes."));
+        }
+        if !unscanned.is_empty() {
+            msg.push('\n');
+            msg.push_str(&trf("{library} answered at once, from the barcodes it last read, without scanning its slots. It scans them when a magazine or its door is closed: take a magazine out and put it back, then use Rescan again.", &[("library", &unscanned.join(", "))]));
         }
         if !new.is_empty() {
             msg.push('\n');

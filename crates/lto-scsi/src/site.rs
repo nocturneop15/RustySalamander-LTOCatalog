@@ -281,6 +281,12 @@ impl Site {
         Ok(())
     }
 
+    /// The libraries whose last rescan didn't scan, by name
+    /// ([`Library::rescan_unscanned`]).
+    pub fn unscanned(&self) -> Vec<String> {
+        self.libraries.iter().filter(|l| l.rescan_unscanned()).map(|l| l.name.clone()).collect()
+    }
+
     /// Whether a library is still taking in its mail slot ([`Library::settling`]).
     pub fn settling(&self) -> bool {
         self.libraries.iter().any(|l| l.settling())

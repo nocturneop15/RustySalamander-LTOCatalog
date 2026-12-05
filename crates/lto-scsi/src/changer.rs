@@ -12,6 +12,10 @@ const T_INIT: u32 = 60 * 60;
 /// INITIALIZE ELEMENT STATUS (one that scans after answering).
 const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// A rescan that took less than this didn't scan: the library answered
+/// from the barcodes it last read.
+const SCANNED_AT_LEAST: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How many times a robot's command is sent again after UNIT ATTENTION.
 const ATTENTION_RETRIES: usize = 5;
 
@@ -187,28 +191,58 @@ impl Changer {
         Ok(())
     }
 
-    /// INITIALIZE ELEMENT STATUS: scan every slot's barcode again (slow).
-    /// A library that answers at once and scans afterwards says it is
+    /// Have the library read every slot's barcode again (slow).
+    ///
+    /// Libraries answer plain INITIALIZE ELEMENT STATUS (07h) from the
+    /// barcodes they last read (an IBM TS3100 does, in 12 ms), so the
+    /// command WITH RANGE is sent first, for every element and without its
+    /// FAST bit: SMC's 37h, and IBM's own E7h on an IBM library. A command
+    /// the library doesn't know (ILLEGAL REQUEST), or one it answered at
+    /// once without scanning, is followed by the next; 07h is the last. A
+    /// library that answers at once and scans afterwards says it is
     /// becoming ready meanwhile: that is waited for, so the inventory read
-    /// next is the new one. How long it all took goes into the log.
-    pub fn rescan(&mut self) -> Result<()> {
-        let started = std::time::Instant::now();
-        crate::log!("rescan: INITIALIZE ELEMENT STATUS sent to {}", self.t.describe());
-        run_robot(&mut *self.t, "INITIALIZE ELEMENT STATUS", &[0x07, 0, 0, 0, 0, 0], None, T_INIT)?;
-        let answered = started.elapsed();
-        self.wait_ready(SCAN_LIMIT)?;
-        let total = started.elapsed();
-        crate::log!(
-            "rescan: the library answered after {:.1} s and was ready after {:.1} s{}",
-            answered.as_secs_f64(),
-            total.as_secs_f64(),
-            if total.as_secs() < 5 {
-                "; that quick, it didn't scan the slots now (libraries scan a magazine or the slots when a door or magazine is closed, and keep what they read)"
-            } else {
-                ""
+    /// next is the new one. How long each took goes into the log.
+    ///
+    /// Whether the library scanned comes back: false when every way was
+    /// answered at once (from what it last read).
+    pub fn rescan(&mut self) -> Result<bool> {
+        let ibm = self.inquiry().is_ok_and(|i| i.vendor.trim() == "IBM");
+        // RANGE 0: every element, the address and count unused; FAST 0: scan
+        let mut ways: Vec<(&'static str, Vec<u8>)> = vec![("INITIALIZE ELEMENT STATUS WITH RANGE", vec![0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        if ibm {
+            ways.push(("INITIALIZE ELEMENT STATUS WITH RANGE (IBM)", vec![0xE7, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        ways.push(("INITIALIZE ELEMENT STATUS", vec![0x07, 0, 0, 0, 0, 0]));
+        let last = ways.len() - 1;
+        for (i, (op, cdb)) in ways.into_iter().enumerate() {
+            let started = std::time::Instant::now();
+            crate::log!("rescan: {op} sent to {}", self.t.describe());
+            match run_robot(&mut *self.t, op, &cdb, None, T_INIT) {
+                Err(Error::Check { sense, .. }) if sense.key == crate::sense::key::ILLEGAL_REQUEST && i < last => {
+                    crate::log!("rescan: the library doesn't take {op} ({sense}): the next way");
+                    continue;
+                }
+                r => r?,
+            };
+            let answered = started.elapsed();
+            self.wait_ready(SCAN_LIMIT)?;
+            let total = started.elapsed();
+            let scanned = total >= SCANNED_AT_LEAST;
+            crate::log!(
+                "rescan: the library answered {op} after {:.1} s and was ready after {:.1} s{}",
+                answered.as_secs_f64(),
+                total.as_secs_f64(),
+                match (scanned, i < last) {
+                    (true, _) => "",
+                    (false, true) => "; that quick, it didn't scan the slots: the next way",
+                    (false, false) => "; that quick, it didn't scan the slots now (libraries scan a magazine or the slots when a door or magazine is closed, and keep what they read)",
+                }
+            );
+            if scanned {
+                return Ok(true);
             }
-        );
-        Ok(())
+        }
+        Ok(false)
     }
 
     /// Wait, at most `limit`, while the changer says it is becoming ready

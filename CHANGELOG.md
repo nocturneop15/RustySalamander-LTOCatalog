@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Rescan the libraries' barcodes really scans:** an IBM TS3100 answered the plain INITIALIZE ELEMENT STATUS (07h) in 12 ms from the barcodes it last read, without moving the robot. Rescan now sends INITIALIZE ELEMENT STATUS WITH RANGE for every element without its FAST bit (SMC's 37h, then IBM's E7h on an IBM library), and the plain command only after those; one the library doesn't take, or answers at once, is followed by the next. When every way was answered at once, Rescan says so (the library scans when a magazine or its door is closed) instead of reporting the tapes as freshly read. The log says which command was sent and how long the library took.
+
 ## 0.5.3-alpha (2026-12-05)
 
 - **The catalog opens while a tape job runs:** *Open tape catalog*, *Search the catalog…* and the search itself are offered while a backup, check, format, import or another tape command is running, and the tapes can be browsed meanwhile; the job's progress and its Cancel in the status bar stay the job's. Before, every command of the plugin waited until the job was done. **Needs RustySalamander 0.9.20** (plugin interface 11); older versions don't load this version of the plugin.

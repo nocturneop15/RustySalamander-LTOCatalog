@@ -479,22 +479,33 @@ fn search_the_catalog_and_copy_from_the_results() {
 }
 
 /// Inventory reads what the libraries last read; Rescan has them scan
-/// every slot (INITIALIZE ELEMENT STATUS) and waits while they are busy
-/// scanning before reading the inventory.
+/// every slot and waits while they are busy scanning before reading the
+/// inventory. INITIALIZE ELEMENT STATUS WITH RANGE goes first (SMC's 37h,
+/// then IBM's E7h), as a TS3100 answers plain INITIALIZE ELEMENT STATUS
+/// (07h) from what it last read; one the library doesn't know, or answered
+/// at once (the simulator always does), is followed by the next.
 #[test]
 fn rescan_has_the_library_scan_its_slots() {
     use lto_scsi::sense::{key, Sense};
     let (sim, p, _dir) = plugin(None);
     let Reply::Message(m) = p.run("inventory", &Values::new()).unwrap() else { panic!() };
-    assert_eq!(sim.count(0x07), 0, "Inventory doesn't scan");
+    assert_eq!(sim.count(0x07) + sim.count(0x37) + sim.count(0xE7), 0, "Inventory doesn't scan");
     assert!(m.contains("Rescan"), "{m}");
     // the library answers at once, then is becoming ready while it scans
     let ready_before = sim.count(0x00);
     sim.state.lock().unwrap().fail_next = Some((0x00, Sense::new(key::NOT_READY, 0x04, 0x01)));
     let Reply::Message(m) = p.run("rescan", &Values::new()).unwrap() else { panic!() };
-    assert_eq!(sim.count(0x07), 1, "Rescan scans");
+    assert_eq!(sim.count(0x37), 1, "Rescan has the library scan, every element");
+    assert_eq!(sim.count(0xE7), 1, "an IBM library's own command, after an answer at once");
+    assert_eq!(sim.count(0x07), 1, "the plain one last");
     assert!(sim.count(0x00) >= ready_before + 2, "waited for the scan");
-    assert!(m.contains("Tapes in the libraries and drives") && !m.contains("Rescan"), "{m}");
+    assert!(m.contains("Tapes in the libraries and drives") && !m.contains("As the libraries last read"), "{m}");
+    // answered at once every way: the person is told the library didn't scan
+    assert!(m.contains("without scanning its slots"), "{m}");
+    // a library that knows only the plain command: it still rescans
+    sim.state.lock().unwrap().fail_next = Some((0x37, Sense::new(key::ILLEGAL_REQUEST, 0x20, 0x00)));
+    p.run("rescan", &Values::new()).unwrap();
+    assert_eq!((sim.count(0x37), sim.count(0xE7), sim.count(0x07)), (2, 2, 2));
 }
 
 /// Several tapes formatted in one job: the form lists the tapes in the

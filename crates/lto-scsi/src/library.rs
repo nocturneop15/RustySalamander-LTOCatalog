@@ -82,6 +82,8 @@ impl DriveCell {
 struct ChangerState {
     changer: Changer,
     inv: Inventory,
+    /// Whether the last rescan had the library scan (`None`: no rescan).
+    scanned: Option<bool>,
 }
 
 /// A tape loaded in a drive, for one job. Dropping it frees the drive; the
@@ -209,7 +211,7 @@ impl Library {
         }
         drives.sort_by_key(|d| d.element);
         let name = identity.product.trim().to_owned();
-        Ok(Library { changer: Mutex::new(ChangerState { changer, inv }), drives, identity, changer_name, notes, name })
+        Ok(Library { changer: Mutex::new(ChangerState { changer, inv, scanned: None }), drives, identity, changer_name, notes, name })
     }
 
     /// Whether one of its drives holds the tape.
@@ -227,7 +229,7 @@ impl Library {
     pub fn refresh(&self, rescan: bool) -> Result<Inventory, Error> {
         let mut c = self.changer.lock().unwrap();
         if rescan {
-            c.changer.rescan()?;
+            c.scanned = Some(c.changer.rescan()?);
         }
         c.inv = c.changer.inventory()?;
         for d in &self.drives {
@@ -235,6 +237,12 @@ impl Library {
             *d.tape.lock().unwrap() = el.filter(|e| e.full).and_then(|e| e.barcode.clone());
         }
         Ok(c.inv.clone())
+    }
+
+    /// The last rescan was answered at once, from the barcodes the library
+    /// last read, without scanning ([`Changer::rescan`]).
+    pub fn rescan_unscanned(&self) -> bool {
+        self.changer.lock().unwrap().scanned == Some(false)
     }
 
     /// Whether the library is still taking in what was put into its mail

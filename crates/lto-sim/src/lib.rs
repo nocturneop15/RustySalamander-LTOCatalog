@@ -674,7 +674,7 @@ impl Transport for SimChanger {
             }
         }
         match cdb[0] {
-            0x00 | 0x07 | 0x1E => good(0),
+            0x00 | 0x07 | 0x1E | 0x37 => good(0),
             0x12 if cdb[1] & 1 != 0 => good(give(data, &serial_page(&format!("SIM{:07}", 1234 + s.id as u32)))),
             0x12 => good(give(data, &inquiry_data(lto_scsi::TYPE_CHANGER, "IBM", "3573-TL"))),
             0xB8 => {
