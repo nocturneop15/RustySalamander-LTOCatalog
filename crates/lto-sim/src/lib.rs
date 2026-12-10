@@ -782,7 +782,7 @@ fn tape_cmd(d: &mut Drive, cdb: &[u8], data: Data<'_>, ew: u64, min_part: u64) -
     match cdb[0] {
         0x00 => good(0),
         0x01 => {
-            d.part = 0;
+            // to the beginning of the current partition, as a real drive does
             d.pos = 0;
             good(0)
         }
@@ -989,7 +989,7 @@ fn tape_cmd(d: &mut Drive, cdb: &[u8], data: Data<'_>, ew: u64, min_part: u64) -
             }
             if d.part != 0 || d.pos != 0 {
                 // FORMAT MEDIUM wants the beginning of partition 0
-                return check(Sense::new(key::ILLEGAL_REQUEST, 0x00, 0x00));
+                return check(Sense::new(key::ILLEGAL_REQUEST, 0x3B, 0x0C));
             }
             let total = cart.total();
             match cdb[2] & 0x0f {
@@ -1331,6 +1331,13 @@ mod tests {
         d.set_compression(false).unwrap();
         d.set_variable_blocks().unwrap();
         assert!(!d.write_protected().unwrap());
+        // a rewind stays in partition 1, yet formatting again (from the end
+        // of partition 1, as after mounting the volume) still works
+        d.space_to_eod().unwrap();
+        d.rewind().unwrap();
+        assert_eq!(d.position().unwrap().partition, 1);
+        d.format_two_partitions(1).unwrap();
+        assert_eq!(d.partitions().unwrap(), 2);
     }
 
     #[test]

@@ -316,7 +316,10 @@ impl TapeDrive {
     /// 37.5 GB) and the second the rest, and format it (FORMAT MEDIUM). Every
     /// bit of data on the tape is lost.
     pub fn format_two_partitions(&mut self, first_gb: u16) -> Result<()> {
-        self.rewind()?;
+        // FORMAT MEDIUM wants the beginning of partition 0; REWIND only goes
+        // to the beginning of the current partition (a tape last read in
+        // partition 1 stays there: 3B/0C, position past beginning of medium)
+        self.locate(0, 0)?;
         // the partition page is set as IBM's LTFS sets it, else as SSC says
         // with every field given; a drive that refuses both says which byte
         let mut tried = Vec::new();

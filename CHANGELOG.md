@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.4-alpha (2026-12-10)
 
+- **Formatting a tape with an LTFS volume works again:** *Format tapes…* read the tape's index first, which left the drive in the data partition; the REWIND before formatting only went back to that partition's beginning, and the drive refused FORMAT MEDIUM (`illegal request (3B/0C)`, position past beginning of medium). The format now locates the beginning of partition 0 itself. Nothing on the tape was erased by the failed format.
 - **Rescan the libraries' barcodes really scans:** an IBM TS3100 answered the plain INITIALIZE ELEMENT STATUS (07h) in 12 ms from the barcodes it last read, without moving the robot. Rescan now sends INITIALIZE ELEMENT STATUS WITH RANGE for every element without its FAST bit (SMC's 37h, then IBM's E7h on an IBM library), and the plain command only after those; one the library doesn't take, or answers at once, is followed by the next. When every way was answered at once, Rescan says so (the library scans when a magazine or its door is closed) instead of reporting the tapes as freshly read. The log says which command was sent and how long the library took.
 
 ## 0.5.3-alpha (2026-12-05)
