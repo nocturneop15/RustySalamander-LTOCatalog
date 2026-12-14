@@ -222,9 +222,25 @@ fn starts_through_the_program() {
 #[test]
 fn language_files_match_the_code() {
     // each source up to its tests
-    let code: Vec<&str> = [include_str!("lib.rs"), include_str!("ask.rs"), include_str!("report.rs"), include_str!("backupwin.rs")].iter().map(|f| f.split("#[cfg(test)]").next().unwrap()).collect();
+    let code: Vec<&str> =
+        [include_str!("lib.rs"), include_str!("ask.rs"), include_str!("report.rs"), include_str!("backupwin.rs")].iter().map(|f| f.split("#[cfg(test)]").next().unwrap()).collect();
     let code = code.join("\n");
-    let code = code.as_str();
+    // a text rustfmt put on the line after its call: as on the same line
+    let mut joined = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        joined.push(c);
+        if c == '(' {
+            let mut space = String::new();
+            while let Some(w) = chars.next_if(|w| w.is_whitespace()) {
+                space.push(w);
+            }
+            if chars.peek() != Some(&'"') {
+                joined.push_str(&space);
+            }
+        }
+    }
+    let code = joined.as_str();
     let mut used = std::collections::BTreeSet::new();
     for marker in ["tr(\"", "trf(\"", "n_(\""] {
         let mut rest = code;

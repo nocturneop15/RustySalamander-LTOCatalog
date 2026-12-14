@@ -67,7 +67,8 @@ impl Settings {
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        let parts = ["changer", &self.changer, "drives", &self.drives, "catalog", &self.catalog, "backup_index", &self.backup_index, "read_ahead", &self.read_ahead, "log", &self.log];
+        let parts =
+            ["changer", &self.changer, "drives", &self.drives, "catalog", &self.catalog, "backup_index", &self.backup_index, "read_ahead", &self.read_ahead, "log", &self.log];
         if let Some(d) = file.parent() {
             fs::create_dir_all(d)?;
         }
@@ -234,7 +235,14 @@ mod tests {
         assert!(data.ends_with(Path::new("RustySalamander").join("plugins").join("ltocatalog")), "{}", data.display());
         assert!(!data.starts_with(&program));
         // settings saved by the plugin are read back, a chosen catalog wins
-        let s = Settings { changer: "scsi:1:0:3:1".into(), drives: String::new(), catalog: r"\\nas\tapes\catalog.sqlite".into(), backup_index: "both".into(), read_ahead: "1024".into(), log: "off".into() };
+        let s = Settings {
+            changer: "scsi:1:0:3:1".into(),
+            drives: String::new(),
+            catalog: r"\\nas\tapes\catalog.sqlite".into(),
+            backup_index: "both".into(),
+            read_ahead: "1024".into(),
+            log: "off".into(),
+        };
         let file = settings_file(&t.join("data"));
         s.save(&file).unwrap();
         let back = Settings::load(&file);

@@ -167,7 +167,13 @@ fn exec_logged(t: &mut dyn Transport, op: &'static str, cdb: &[u8], data: Data<'
                     let mut s = match reply.status {
                         GOOD => "GOOD".to_owned(),
                         CHECK_CONDITION => match &reply.sense {
-                            Some(sense) => format!("CHECK {sense}{}{}{}{}", if sense.filemark { " filemark" } else { "" }, if sense.eom { " EOM" } else { "" }, if sense.ili { " ILI" } else { "" }, sense.info.map(|i| format!(" info={i}")).unwrap_or_default()),
+                            Some(sense) => format!(
+                                "CHECK {sense}{}{}{}{}",
+                                if sense.filemark { " filemark" } else { "" },
+                                if sense.eom { " EOM" } else { "" },
+                                if sense.ili { " ILI" } else { "" },
+                                sense.info.map(|i| format!(" info={i}")).unwrap_or_default()
+                            ),
                             None => "CHECK without sense".to_owned(),
                         },
                         s => format!("status {s:02X}"),

@@ -266,7 +266,9 @@ fn named_streams_possible(f: &fs::File) -> io::Result<bool> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
     const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
     let mut flags = 0u32;
-    if unsafe { GetVolumeInformationByHandleW(f.as_raw_handle() as _, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) } == 0 {
+    if unsafe { GetVolumeInformationByHandleW(f.as_raw_handle() as _, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) }
+        == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(flags & FILE_NAMED_STREAMS != 0)
@@ -283,11 +285,21 @@ fn remove_dir_checked(dir: &Path) -> std::result::Result<(), String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let h = unsafe { CreateFileW(wide.as_ptr(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
     if h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error().to_string());
     }
@@ -303,7 +315,10 @@ fn remove_dir_checked(dir: &Path) -> std::result::Result<(), String> {
     }
     let del = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // fails when it isn't empty: then it stays
-    if unsafe { SetFileInformationByHandle(d.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
+    if unsafe {
+        SetFileInformationByHandle(d.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)
+    } == 0
+    {
         return Err(io::Error::last_os_error().to_string());
     }
     Ok(())
@@ -327,13 +342,23 @@ fn delete_checked(v: &FileDone) -> std::result::Result<(), Kept> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileBasicInfo, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+        CreateFileW, FileBasicInfo, FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
     };
     let Some(want) = v.id else { return Err(Kept::Failed("it wasn't read back from the tape".into())) };
     let wide: Vec<u16> = v.path.as_os_str().encode_wide().chain(Some(0)).collect();
     // no one may write it while it is checked and deleted
-    let h = unsafe { CreateFileW(wide.as_ptr(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
     if h == INVALID_HANDLE_VALUE {
         let e = io::Error::last_os_error();
         return Err(if e.kind() == io::ErrorKind::NotFound { Kept::Changed } else { Kept::Failed(e.to_string()) });
@@ -358,7 +383,10 @@ fn delete_checked(v: &FileDone) -> std::result::Result<(), Kept> {
         unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileBasicInfo, (&basic as *const FILE_BASIC_INFO).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32) };
     }
     let del = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    if unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
+    if unsafe {
+        SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)
+    } == 0
+    {
         return Err(Kept::Failed(io::Error::last_os_error().to_string()));
     }
     // gone once the handle is closed
@@ -867,7 +895,10 @@ impl Run {
         // (unless asked); this backup's own, from a tape it came back to, is
         if !self.opts.replace && !self.report.tapes.iter().any(|t| t.barcode == barcode) && v.index.find(&self.report.set).is_some() {
             log!("{job}: {barcode} already holds \"{}\": not written", self.report.set);
-            return Err(Error::Refused(format!("tape {barcode} already holds the folder \"{}\" of another backup; its files aren't replaced. Choose another name", self.report.set)));
+            return Err(Error::Refused(format!(
+                "tape {barcode} already holds the folder \"{}\" of another backup; its files aren't replaced. Choose another name",
+                self.report.set
+            )));
         }
         // its files replaced: not while the tape's retention runs
         if self.opts.replace && v.index.find(&self.report.set).is_some() {
@@ -894,12 +925,7 @@ impl Run {
         // the files ahead (not those too large for a tape), read from disk
         // while the tape writes
         let ahead = |run: &Run| -> Vec<(usize, PathBuf)> {
-            run.plan[run.next..]
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.size.is_some_and(|s| !capacity.is_some_and(|c| s > c)))
-                .map(|(i, e)| (run.next + i, e.disk.clone()))
-                .collect()
+            run.plan[run.next..].iter().enumerate().filter(|(_, e)| e.size.is_some_and(|s| !capacity.is_some_and(|c| s > c))).map(|(i, e)| (run.next + i, e.disk.clone())).collect()
         };
         let mut prefetch = Prefetch::start(ahead(self), self.opts.read_ahead);
         while self.next < self.plan.len() {
@@ -926,11 +952,7 @@ impl Run {
             };
             // larger than a whole tape: it can't go anywhere
             if capacity.is_some_and(|c| size > c) {
-                log!(
-                    "{job}: \"{rel}\" ({}) is larger than the tape ({}): left out",
-                    lto_scsi::log::bytes(size),
-                    lto_scsi::log::or_unknown(capacity.map(lto_scsi::log::bytes))
-                );
+                log!("{job}: \"{rel}\" ({}) is larger than the tape ({}): left out", lto_scsi::log::bytes(size), lto_scsi::log::or_unknown(capacity.map(lto_scsi::log::bytes)));
                 self.report.too_big.push(disk);
                 self.next += 1;
                 continue;
@@ -943,7 +965,12 @@ impl Run {
                     break;
                 }
             };
-            ui.step(Step::Backup { tape: &barcode, files: (self.done_files, self.report.total_files), bytes: (self.done_bytes, self.report.total_bytes), speed: speed(self.written, self.writing) });
+            ui.step(Step::Backup {
+                tape: &barcode,
+                files: (self.done_files, self.report.total_files),
+                bytes: (self.done_bytes, self.report.total_bytes),
+                speed: speed(self.written, self.writing),
+            });
             // the file read ahead (never out of step; if so, read again from here)
             let opened = match prefetch.next_file() {
                 Some((i, m)) if i == self.next => m,
@@ -1216,7 +1243,12 @@ impl Run {
                 }
             }
         }
-        log!("check {barcode}: {} read in {:.1} s: {}/s on average", lto_scsi::log::bytes(done_bytes), reading.as_secs_f64(), lto_scsi::log::or_unknown(speed(done_bytes, reading).map(lto_scsi::log::bytes)));
+        log!(
+            "check {barcode}: {} read in {:.1} s: {}/s on average",
+            lto_scsi::log::bytes(done_bytes),
+            reading.as_secs_f64(),
+            lto_scsi::log::or_unknown(speed(done_bytes, reading).map(lto_scsi::log::bytes))
+        );
         Ok(())
     }
 
@@ -1340,7 +1372,20 @@ impl Archive {
             plan.iter().filter(|e| e.size.is_none()).count(),
             report.unreadable.len()
         );
-        let mut run = Run { base: base.map(Path::to_path_buf), roots, set_disk, opts, plan, next: 0, done_files: 0, done_bytes: 0, written: 0, writing: std::time::Duration::ZERO, report, rescanned: false };
+        let mut run = Run {
+            base: base.map(Path::to_path_buf),
+            roots,
+            set_disk,
+            opts,
+            plan,
+            next: 0,
+            done_files: 0,
+            done_bytes: 0,
+            written: 0,
+            writing: std::time::Duration::ZERO,
+            report,
+            rescanned: false,
+        };
         // whatever stops it, the backup ends with its report
         match self.onto_tapes(&mut run, &ticked, ui) {
             Ok(()) => {}
@@ -1351,7 +1396,12 @@ impl Archive {
             }
         }
         let (files, bytes) = run.report.written();
-        log!("{job}: {} sent to tapes in {:.1} s of writing: {}/s on average", lto_scsi::log::bytes(run.written), run.writing.as_secs_f64(), lto_scsi::log::or_unknown(speed(run.written, run.writing).map(lto_scsi::log::bytes)));
+        log!(
+            "{job}: {} sent to tapes in {:.1} s of writing: {}/s on average",
+            lto_scsi::log::bytes(run.written),
+            run.writing.as_secs_f64(),
+            lto_scsi::log::or_unknown(speed(run.written, run.writing).map(lto_scsi::log::bytes))
+        );
         log!(
             "{job} done: {files} files, {} on {}; too big {}, unreadable {}, attribute left {}, cancelled {}, tapes failed: {}, stopped by: {}",
             lto_scsi::log::bytes(bytes),
@@ -1424,7 +1474,13 @@ impl Archive {
                 Err(Error::NotInLibrary(b)) if pooled && b.eq_ignore_ascii_case(&barcode) => return Err(Error::Cancelled),
                 Err(e) => Err(e),
             };
-            log!("{job}: {barcode} ended: {}", match &r { Ok(e) => format!("{e:?}"), Err(e) => format!("error: {e}") });
+            log!(
+                "{job}: {barcode} ended: {}",
+                match &r {
+                    Ok(e) => format!("{e:?}"),
+                    Err(e) => format!("error: {e}"),
+                }
+            );
             match r {
                 Ok(Ended::Done | Ended::Full) => {}
                 Ok(Ended::Cancelled) | Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -1494,7 +1550,11 @@ impl Archive {
             }
         }
         picks.sort_by(|a, b| (a.0, a.1, &a.2.barcode).cmp(&(b.0, b.1, &b.2.barcode)));
-        log!("{job}: the pool for the next {}: {}", lto_scsi::log::bytes(need), lto_scsi::log::list(picks.iter().map(|(out, k, t)| format!("{} ({k:?}{})", t.barcode, if *out { ", outside" } else { "" }))));
+        log!(
+            "{job}: the pool for the next {}: {}",
+            lto_scsi::log::bytes(need),
+            lto_scsi::log::list(picks.iter().map(|(out, k, t)| format!("{} ({k:?}{})", t.barcode, if *out { ", outside" } else { "" })))
+        );
         for (_, kind, t) in picks {
             let b = t.barcode.clone();
             seen.push(b.clone());
@@ -1608,7 +1668,12 @@ impl Archive {
             seen.push(b.clone());
             let known = self.catalog.lock().unwrap().tape(&b)?;
             match &known {
-                Some(t) => log!("{job}: new tape {b}: in the catalog volume {}, generation {}, {} files", if t.uuid.is_empty() { "(none)" } else { t.uuid.as_str() }, t.generation, t.files),
+                Some(t) => log!(
+                    "{job}: new tape {b}: in the catalog volume {}, generation {}, {} files",
+                    if t.uuid.is_empty() { "(none)" } else { t.uuid.as_str() },
+                    t.generation,
+                    t.files
+                ),
                 None => log!("{job}: new tape {b}: not in the catalog"),
             }
             if known.as_ref().is_some_and(|t| !t.appendable) {
@@ -1646,7 +1711,13 @@ impl Archive {
                 Some(_) => {
                     let erasable = self.catalog.lock().unwrap().tape(&b)?.filter(|t| t.may_overwrite(Time::now()).is_ok());
                     let answer = erasable.as_ref().map(|t| ui.confirm_overwrite(t));
-                    log!("{job}: new tape {b}: {}", match answer { Some(a) => format!("overwritable; asked to erase it: {a:?}"), None => "its files may not be erased (its settings): refused".into() });
+                    log!(
+                        "{job}: new tape {b}: {}",
+                        match answer {
+                            Some(a) => format!("overwritable; asked to erase it: {a:?}"),
+                            None => "its files may not be erased (its settings): refused".into(),
+                        }
+                    );
                     match answer {
                         Some(Answer::Retry) => {
                             self.format_checked(&b, &b, ui, false)?;

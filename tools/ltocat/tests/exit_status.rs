@@ -18,7 +18,14 @@ impl Drop for Scratch {
 /// and output.
 fn ltocat(dir: &Path, args: &[&str], input: &str) -> (i32, String) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ltocat"))
-        .args(["--sim", &dir.join("sim.bin").display().to_string(), "--catalog", &dir.join("cat.sqlite").display().to_string(), "--log", &dir.join("ltocat.log").display().to_string()])
+        .args([
+            "--sim",
+            &dir.join("sim.bin").display().to_string(),
+            "--catalog",
+            &dir.join("cat.sqlite").display().to_string(),
+            "--log",
+            &dir.join("ltocat.log").display().to_string(),
+        ])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.5-alpha (2026-12-14)
+
+- **The tape no longer shoe-shines behind a slower disk:** with the read-ahead buffer, the tape took the records as fast as it could (~130 MiB/s on an LTO-5) from a disk reading ~78 MiB/s, emptied the buffer every few seconds, stopped, wound back and started again, seconds lost each time and wear on the tape and the heads. The records now go to the tape at about the disk's speed, a little faster as the buffer fills and slower as it empties, so the buffer stays about half full and the drive streams at a speed of its range (speed matching). With the buffer nearly full (the disk the faster) the tape isn't held back, and a disk slower than 40 MiB/s (slower than LTO-5 and LTO-6 drives can stream) isn't paced for. When the buffer runs empty all the same, the tape gets nothing more until it is half full again (10 s at most), so the tape writes in long runs; a job starts writing once the buffer is half full. The log's `read ahead:` lines also say the pace (`paced to 78.0 MiB/s` or `not paced`), how long the tape was held back, and how many times the buffer ran empty.
+- The source is formatted with rustfmt throughout; nothing else changes.
+
 ## 0.5.4-alpha (2026-12-10)
 
 - **Formatting a tape with an LTFS volume works again:** *Format tapes…* read the tape's index first, which left the drive in the data partition; the REWIND before formatting only went back to that partition's beginning, and the drive refused FORMAT MEDIUM (`illegal request (3B/0C)`, position past beginning of medium). The format now locates the beginning of partition 0 itself. Nothing on the tape was erased by the failed format.

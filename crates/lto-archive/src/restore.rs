@@ -212,7 +212,9 @@ impl ToFolder {
             Err(e) => Err(e),
             Ok(m) if is_link(&m) => Err(invalid(format!("\"{}\" is a link or a junction: it isn't replaced", target.display()))),
             Ok(m) if m.is_dir() => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("\"{}\" is a folder", target.display()))),
-            Ok(_) if self.overwrite == Overwrite::Never => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("\"{}\" already exists; it was left as it is", target.display()))),
+            Ok(_) if self.overwrite == Overwrite::Never => {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("\"{}\" already exists; it was left as it is", target.display())))
+            }
             Ok(_) => Ok(()),
         }
     }
@@ -326,7 +328,9 @@ fn discard(f: fs::File, _tmp: &Path) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
     let del = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    unsafe { SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) };
+    unsafe {
+        SetFileInformationByHandle(f.as_raw_handle() as _, FileDispositionInfo, (&del as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)
+    };
     drop(f);
 }
 
@@ -414,7 +418,7 @@ mod tests {
     fn names_that_leave_the_folder_are_refused() {
         let d = scratch("names");
         let mut s = ToFolder::new(&d, Overwrite::Replace).unwrap();
-        for bad in ["T1\\..\\..\\x.txt","T1\\CON", "T1\\dir\\nul.txt"] {
+        for bad in ["T1\\..\\..\\x.txt", "T1\\CON", "T1\\dir\\nul.txt"] {
             assert!(s.begin_file(bad, 1, Time::now()).is_err(), "{bad}");
         }
         let _ = fs::remove_dir_all(&d);

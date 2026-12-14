@@ -10,9 +10,17 @@ use std::borrow::Cow;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tok<'a> {
     /// `<name attr="v">` (or `<name/>` when `empty`); `at` is where `<` is.
-    Start { name: &'a str, attrs: Vec<(&'a str, String)>, empty: bool, at: usize },
+    Start {
+        name: &'a str,
+        attrs: Vec<(&'a str, String)>,
+        empty: bool,
+        at: usize,
+    },
     /// `</name>`; `end` is just after `>`.
-    End { name: &'a str, end: usize },
+    End {
+        name: &'a str,
+        end: usize,
+    },
     /// Text between tags, entities decoded.
     Text(Cow<'a, str>),
     Eof,

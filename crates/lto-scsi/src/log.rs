@@ -307,16 +307,7 @@ pub fn flush_counts() {
 fn write_counts(x: &Counts) {
     let wall = x.first.elapsed().as_secs_f64();
     let mb_s = if wall > 0.0 { x.bytes as f64 / wall / 1e6 } else { 0.0 };
-    line(format_args!(
-        "{} {} x{} records, {} bytes, {:.1} s in the commands, {:.1} s in all, {:.1} MB/s",
-        x.device,
-        x.op,
-        x.records,
-        x.bytes,
-        x.took.as_secs_f64(),
-        wall,
-        mb_s
-    ));
+    line(format_args!("{} {} x{} records, {} bytes, {:.1} s in the commands, {:.1} s in all, {:.1} MB/s", x.device, x.op, x.records, x.bytes, x.took.as_secs_f64(), wall, mb_s));
 }
 
 /// A number of bytes for the log: exact, and readable when large

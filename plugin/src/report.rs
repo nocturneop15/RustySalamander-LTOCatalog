@@ -71,16 +71,26 @@ pub fn backup(r: &BackupReport, opts: BackupOptions, items: &[PathBuf]) -> Repor
     let deleted_ok = r.deleted.as_ref().is_none_or(|d| d.failed.is_empty() && d.changed.is_empty() && d.stopped.is_none());
     let ok = r.error.is_none() && !r.cancelled && r.unreadable.is_empty() && r.too_big.is_empty() && files >= r.total_files && checked_ok && deleted_ok;
     let headline = if let Some(e) = &r.error {
-        trf("The backup stopped: {error}\n{files} of {total} files ({size}) were backed up into \"{set}\" before; they are on the tapes.", &[("error", e), ("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)])
+        trf(
+            "The backup stopped: {error}\n{files} of {total} files ({size}) were backed up into \"{set}\" before; they are on the tapes.",
+            &[("error", e), ("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)],
+        )
     } else if r.cancelled {
-        trf("Cancelled. {files} of {total} files ({size}) were backed up into \"{set}\" before; they are on the tapes.", &[("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)])
+        trf(
+            "Cancelled. {files} of {total} files ({size}) were backed up into \"{set}\" before; they are on the tapes.",
+            &[("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)],
+        )
     } else if ok {
         trf("{files} files ({size}) backed up into \"{set}\".", &[("files", &files), ("size", &size_text(bytes)), ("set", &r.set)])
     } else {
-        trf("{files} of {total} files ({size}) backed up into \"{set}\", but not everything: see below.", &[("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)])
+        trf(
+            "{files} of {total} files ({size}) backed up into \"{set}\", but not everything: see below.",
+            &[("files", &files), ("total", &r.total_files), ("size", &size_text(bytes)), ("set", &r.set)],
+        )
     };
     let found = trf("Found: {folders} folders, {files} files ({size}).", &[("folders", &r.total_folders), ("files", &r.total_files), ("size", &size_text(r.total_bytes))]);
-    let tapes: Vec<String> = r.tapes.iter().map(|t| trf("{barcode}: {files} files, {size}", &[("barcode", &t.barcode), ("files", &t.files), ("size", &size_text(t.bytes))])).collect();
+    let tapes: Vec<String> =
+        r.tapes.iter().map(|t| trf("{barcode}: {files} files, {size}", &[("barcode", &t.barcode), ("files", &t.files), ("size", &size_text(t.bytes))])).collect();
     let problems: [(String, Vec<String>); 4] = [
         (trf("Tapes that failed, noted as damaged in the catalog ({n}):", &[("n", &r.failed_tapes.len())]), r.failed_tapes.iter().map(|(b, why)| format!("{b}: {why}")).collect()),
         (trf("Left out, larger than a whole tape ({n}):", &[("n", &r.too_big.len())]), r.too_big.iter().map(|p| p.display().to_string()).collect()),
@@ -160,17 +170,20 @@ pub fn backup(r: &BackupReport, opts: BackupOptions, items: &[PathBuf]) -> Repor
         String::new(),
         trf("On the tapes: {set}", &[("set", &r.set)]),
         trf("Backed up: {what}; Archive attribute cleared: {clear}", &[("what", &what), ("clear", &clear)]),
-        trf("Checked after writing: {checked}; deleted from disk: {delete}", &[
-            ("checked", &if opts.verify { tr("yes") } else { tr("no") }),
-            (
-                "delete",
-                &match opts.delete {
-                    DeleteSource::Keep => tr("no"),
-                    DeleteSource::Ask => tr("after asking"),
-                    DeleteSource::Auto => tr("yes, without asking"),
-                },
-            ),
-        ]),
+        trf(
+            "Checked after writing: {checked}; deleted from disk: {delete}",
+            &[
+                ("checked", &if opts.verify { tr("yes") } else { tr("no") }),
+                (
+                    "delete",
+                    &match opts.delete {
+                        DeleteSource::Keep => tr("no"),
+                        DeleteSource::Ask => tr("after asking"),
+                        DeleteSource::Auto => tr("yes, without asking"),
+                    },
+                ),
+            ],
+        ),
         String::new(),
         if ok { tr("Result: everything was backed up.") } else { tr("Result: NOT everything was backed up.") },
         headline.clone(),
@@ -477,7 +490,9 @@ mod tests {
             total_files: 40,
             ..BackupReport::default()
         };
-        for (report, dark) in [(backup(&r, opts(), &[PathBuf::from("D:\\Data")]), true), (backup(&BackupReport { unreadable: Vec::new(), ..r.clone() }, opts(), &[PathBuf::from("D:\\Data")]), false)] {
+        for (report, dark) in
+            [(backup(&r, opts(), &[PathBuf::from("D:\\Data")]), true), (backup(&BackupReport { unreadable: Vec::new(), ..r.clone() }, opts(), &[PathBuf::from("D:\\Data")]), false)]
+        {
             let ok = report.ok;
             let mut w = ReportWin { title: "Backup report".into(), report, saving: None, saved: None, dialog_set: false, opened: crate::ask::Opened::new().0 };
             let ctx = egui::Context::default();
@@ -498,7 +513,10 @@ mod tests {
                 .collect();
             assert!(colors.contains(&want), "ok {ok}: {colors:?}");
             // Enter closes it
-            let enter = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() };
+            let enter = egui::RawInput {
+                events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+                ..Default::default()
+            };
             let _ = ctx.run(enter, |ctx| assert!(!w.show(ctx)));
         }
     }

@@ -31,20 +31,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ltfs::{File, Index, Node, Time, Times, Volume};
 use lto_catalog::{Catalog, Condition, Protection, Tape};
 use lto_scsi::library::{Lease, LoadError};
 use lto_scsi::log;
 use lto_scsi::site::{Devices, Places, Site};
 use lto_scsi::tape::{attr, TapeDrive};
-use ltfs::{File, Index, Node, Time, Times, Volume};
 
 mod backup;
 pub mod digest;
 mod prefetch;
 pub mod restore;
 pub use backup::{
-    FileId,
-    archive_set, archive_set_name, backup_set_name, clear_archive, dated, delete_source, set_folder, set_archive, BackupOptions, BackupReport, DeleteReport, DeleteSource, FileDone, InterimIndex, NewTapeProblem, TapeDone, COMMIT_EVERY,
+    archive_set, archive_set_name, backup_set_name, clear_archive, dated, delete_source, set_archive, set_folder, BackupOptions, BackupReport, DeleteReport, DeleteSource,
+    FileDone, FileId, InterimIndex, NewTapeProblem, TapeDone, COMMIT_EVERY,
 };
 
 /// What to do about a tape that no library or drive has.
@@ -314,7 +314,10 @@ pub enum Error {
     NotAppendable(String),
     /// The tape holds files that may not be erased: it isn't overwritable,
     /// or its retention hasn't run out. Its settings have to change first.
-    Protected { barcode: String, why: Protection },
+    Protected {
+        barcode: String,
+        why: Protection,
+    },
     /// The catalog's contents of the tape were older than the tape's; they
     /// have been updated, and the change was not made.
     StaleCatalog(String),
@@ -333,11 +336,20 @@ pub enum Error {
     /// The drive that was to hold `wanted` holds a cartridge that says it is
     /// `found` (the library's drives matched to the wrong tape devices, or
     /// tapes moved outside this program); nothing was done to it.
-    WrongTape { wanted: String, found: String, drive: String },
+    WrongTape {
+        wanted: String,
+        found: String,
+        drive: String,
+    },
     /// The tape mounted as `barcode` holds another LTFS volume than the one
     /// the catalog has for it (`belongs_to`: the tape the catalog has that
     /// volume for); nothing was done to it, the catalog wasn't changed.
-    OtherVolume { barcode: String, catalog: String, tape: String, belongs_to: Option<String> },
+    OtherVolume {
+        barcode: String,
+        catalog: String,
+        tape: String,
+        belongs_to: Option<String>,
+    },
     Cancelled,
     Library(lto_scsi::Error),
     Ltfs(ltfs::Error),
@@ -817,12 +829,7 @@ impl Archive {
         let catalogs = known.as_ref().map(|t| t.uuid.clone()).unwrap_or_default();
         if (!catalogs.is_empty() && catalogs != v.index.volume_uuid) || owner.is_some() {
             let belongs_to = owner;
-            log!(
-                "catalog {}: ANOTHER VOLUME in the drive ({} belongs to {}): stopped",
-                v.barcode,
-                v.index.volume_uuid,
-                belongs_to.as_deref().unwrap_or("no tape in the catalog")
-            );
+            log!("catalog {}: ANOTHER VOLUME in the drive ({} belongs to {}): stopped", v.barcode, v.index.volume_uuid, belongs_to.as_deref().unwrap_or("no tape in the catalog"));
             self.catalog.lock().unwrap().set_confirmed(&v.barcode, false)?;
             return Err(Error::OtherVolume { barcode: v.barcode.clone(), catalog: catalogs, tape: v.index.volume_uuid.clone(), belongs_to });
         }
@@ -884,7 +891,12 @@ impl Archive {
             self.catalog.lock().unwrap().set_confirmed(barcode, false)?;
             return self.same_identity(barcode, None);
         }
-        log!("catalog {barcode}: STARTED OVER: the tape holds no LTFS volume; the listing of volume {} ({} files, generation {}) and the tape's settings were cleared", t.uuid, t.files, t.generation);
+        log!(
+            "catalog {barcode}: STARTED OVER: the tape holds no LTFS volume; the listing of volume {} ({} files, generation {}) and the tape's settings were cleared",
+            t.uuid,
+            t.files,
+            t.generation
+        );
         self.catalog.lock().unwrap().start_over(barcode, write_protected)?;
         Ok(())
     }
@@ -921,7 +933,12 @@ impl Archive {
         );
         cat.start_over(barcode, None)?;
         if let Some(o) = owner {
-            log!("catalog {}: STARTED OVER: its volume {uuid} ({} files, generation {}) is on the tape {barcode}; its listing and settings were cleared", o.barcode, o.files, o.generation);
+            log!(
+                "catalog {}: STARTED OVER: its volume {uuid} ({} files, generation {}) is on the tape {barcode}; its listing and settings were cleared",
+                o.barcode,
+                o.files,
+                o.generation
+            );
             cat.start_over(&o.barcode, None)?;
         }
         Ok(())
@@ -1325,7 +1342,12 @@ impl Archive {
             if ui.cancelled() {
                 return Err(Error::Cancelled);
             }
-            ui.step(Step::Verifying { tape: &barcode, files: (report.files, report.total_files), bytes: (report.bytes, report.total_bytes), speed: backup::speed(report.bytes, reading) });
+            ui.step(Step::Verifying {
+                tape: &barcode,
+                files: (report.files, report.total_files),
+                bytes: (report.bytes, report.total_bytes),
+                speed: backup::speed(report.bytes, reading),
+            });
             let mut read = 0u64;
             let began = Instant::now();
             let mut shown = began;
@@ -1380,7 +1402,12 @@ impl Archive {
                 Err(e) => return Err(e.into()),
             }
         }
-        log!("verify {barcode}: {} read in {:.1} s: {}/s on average", lto_scsi::log::bytes(report.bytes), reading.as_secs_f64(), lto_scsi::log::or_unknown(backup::speed(report.bytes, reading).map(lto_scsi::log::bytes)));
+        log!(
+            "verify {barcode}: {} read in {:.1} s: {}/s on average",
+            lto_scsi::log::bytes(report.bytes),
+            reading.as_secs_f64(),
+            lto_scsi::log::or_unknown(backup::speed(report.bytes, reading).map(lto_scsi::log::bytes))
+        );
         Ok(())
     }
 
@@ -1705,7 +1732,12 @@ impl Archive {
             if t.uuid != tape.uuid {
                 // the catalog has nothing on this volume (forgotten, or
                 // another one): what the tape says decides
-                log!("format {barcode}: the catalog doesn't have the volume {}: the tape's settings decide (overwritable {}, retention {} days)", tape.uuid, tape.overwritable, tape.retention_days);
+                log!(
+                    "format {barcode}: the catalog doesn't have the volume {}: the tape's settings decide (overwritable {}, retention {} days)",
+                    tape.uuid,
+                    tape.overwritable,
+                    tape.retention_days
+                );
                 t = tape.clone();
             } else if catalog_set > tape_set {
                 log!("format {barcode}: the catalog's settings were changed after the tape was last written: they decide");
@@ -1836,7 +1868,9 @@ fn canonical(index: &Index, path: &str) -> String {
     let mut out = Vec::new();
     let mut dir = &index.root;
     for p in ltfs::index::split(path) {
-        let Some(n) = dir.children.iter().find(|c| c.name() == p).or_else(|| dir.children.iter().find(|c| c.name().to_lowercase() == p.to_lowercase())) else { return path.to_owned() };
+        let Some(n) = dir.children.iter().find(|c| c.name() == p).or_else(|| dir.children.iter().find(|c| c.name().to_lowercase() == p.to_lowercase())) else {
+            return path.to_owned();
+        };
         out.push(n.name().to_owned());
         if let Node::Dir(d) = n {
             dir = d;

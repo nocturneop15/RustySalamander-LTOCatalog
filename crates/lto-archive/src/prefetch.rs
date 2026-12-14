@@ -5,12 +5,22 @@
 //! none, each file is read when it is written, as before. While it runs,
 //! the log says every [`STATUS_EVERY`] how full the buffer is and which
 //! side waited for the other.
+//!
+//! A tape drive must not run dry: when its own buffer empties it stops,
+//! winds back and starts again (shoe-shining), seconds lost each time and
+//! wear on the tape and the heads. A drive streams at any speed in its range
+//! (speed matching) when the data comes steadily, so when the disk is slower
+//! than the tape, the records are handed to the tape at about the disk's
+//! speed ([`pace`]) rather than as fast as it takes them, which emptied the
+//! queue every few seconds. When the queue runs empty all the same (a disk
+//! too slow to pace for), the tape gets nothing more until the queue is
+//! half full again ([`REFILL_MAX`] at most), so it writes in long runs.
 
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,14 +32,48 @@ pub const CHUNK: usize = ltfs::label::BLOCK_SIZE as usize;
 /// How often the buffer's state goes into the log while files are written.
 pub const STATUS_EVERY: Duration = Duration::from_secs(5);
 
+/// The slowest the tape is paced to, in bytes a second: about the slowest
+/// speed LTO-5 and LTO-6 drives stream at. A disk slower than this isn't
+/// paced for; the tape then writes whenever the queue is half full.
+const MIN_PACE: f64 = 40.0 * 1024.0 * 1024.0;
+
+/// At most this long the tape waits for a queue that ran empty to fill to
+/// half, so a very slow disk still gets its data written (and Cancel
+/// answered).
+const REFILL_MAX: Duration = Duration::from_secs(10);
+
+/// The disk's speed is measured over about this long.
+const RATE_OVER: Duration = Duration::from_secs(3);
+
+/// Ahead of its pace the tape may get at most this much at once.
+const SLACK: Duration = Duration::from_millis(100);
+
+/// The speed to hand records to the tape at, in bytes a second, for a disk
+/// reading `rate` bytes a second and a queue `fill` full (0 to 1); `None`:
+/// as fast as the tape takes them. Steady at the disk's speed with the
+/// queue half full, faster as it fills, slower as it empties: the queue
+/// stays about half full. Not paced with the queue nearly full (the disk is
+/// the faster) or for a disk slower than [`MIN_PACE`].
+fn pace(rate: f64, fill: f64) -> Option<f64> {
+    if fill >= 0.9 || rate < MIN_PACE {
+        return None;
+    }
+    Some((rate * (0.5 + fill)).max(MIN_PACE))
+}
+
 /// What the reading thread and the writer share: bytes in the queue, read
 /// from disk in all, and the time the reading thread waited for room (the
 /// queue full: the tape is the slower side).
 #[derive(Default)]
 struct Stats {
     queued: AtomicU64,
+    /// Messages in the queue: many small files fill its slots before its
+    /// bytes.
+    messages: AtomicU64,
     read: AtomicU64,
     disk_waited_ns: AtomicU64,
+    /// The reading thread is done: nothing more comes.
+    finished: AtomicBool,
 }
 
 /// The queue's writer side: the records read ahead, and the counts for the
@@ -38,8 +82,9 @@ struct Queue {
     rx: Receiver<Msg>,
     done: bool,
     stats: Arc<Stats>,
-    /// The buffer's size, in bytes.
+    /// The buffer's size, in bytes, and in messages.
     capacity: u64,
+    slots: u64,
     /// Bytes handed to the tape, and the time the tape waited for the disk
     /// (the queue empty).
     taken: u64,
@@ -49,37 +94,105 @@ struct Queue {
     /// waits), for the rates since.
     last: Instant,
     last_counts: (u64, u64, Duration, Duration),
+    /// The disk's speed (bytes a second, `None` until measured) and when,
+    /// at how many bytes read, it was last measured.
+    rate: Option<f64>,
+    measured: (Instant, u64),
+    /// The pace: the speed the tape is held to (`None`: not held) and when
+    /// the records handed to it so far are due; the time it was held back
+    /// in all, and since the last status.
+    pace: Option<f64>,
+    due: Option<Instant>,
+    held: Duration,
+    last_held: Duration,
+    /// The queue ran empty: since when it is waited for to fill, and how
+    /// many times in all and since the last status.
+    refilling: Option<Instant>,
+    dry: u64,
+    last_dry: u64,
 }
 
 impl Queue {
     /// The next message; `None` once the reading thread is gone. While it
     /// waits (the tape waiting for the disk), the status still goes into
-    /// the log.
+    /// the log. Once the queue ran empty, it waits for it to be half full
+    /// again.
     fn recv(&mut self) -> Option<Msg> {
         if self.done {
             return None;
         }
         loop {
-            let left = STATUS_EVERY.saturating_sub(self.last.elapsed());
-            let began = Instant::now();
-            let got = self.rx.recv_timeout(left.max(Duration::from_millis(1)));
-            self.tape_waited += began.elapsed();
             if self.last.elapsed() >= STATUS_EVERY {
                 self.status();
             }
-            match got {
+            if let Some(since) = self.refilling {
+                if self.fill() >= 0.5 || self.stats.finished.load(Ordering::Acquire) || since.elapsed() >= REFILL_MAX {
+                    self.refilling = None;
+                } else {
+                    let began = Instant::now();
+                    std::thread::sleep(Duration::from_millis(10));
+                    self.tape_waited += began.elapsed();
+                    continue;
+                }
+            }
+            match self.rx.try_recv() {
                 Ok(m) => {
+                    self.stats.messages.fetch_sub(1, Ordering::Relaxed);
                     if let Msg::Data(d) = &m {
                         self.stats.queued.fetch_sub(d.len() as u64, Ordering::Relaxed);
                     }
                     return Some(m);
                 }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
+                Err(TryRecvError::Empty) => {
+                    // ran dry (not counted at the start, before anything came)
+                    if self.taken > 0 && !self.stats.finished.load(Ordering::Acquire) {
+                        self.dry += 1;
+                    }
+                    self.refilling = Some(Instant::now());
+                    self.due = None;
+                }
+                Err(TryRecvError::Disconnected) => {
                     self.done = true;
                     return None;
                 }
             }
+        }
+    }
+
+    /// How full the queue is, 0 to 1: of its bytes or of its slots,
+    /// whichever is fuller.
+    fn fill(&self) -> f64 {
+        let bytes = self.stats.queued.load(Ordering::Relaxed) as f64 / self.capacity.max(1) as f64;
+        let slots = self.stats.messages.load(Ordering::Relaxed) as f64 / self.slots.max(1) as f64;
+        bytes.max(slots).min(1.0)
+    }
+
+    /// Before `n` bytes go to the tape: held back to the pace, if any (see
+    /// [`pace`]).
+    fn pace(&mut self, n: usize) {
+        let now = Instant::now();
+        let (then, read_then) = self.measured;
+        let dt = now.duration_since(then).as_secs_f64();
+        if dt >= 0.5 {
+            let read = self.stats.read.load(Ordering::Relaxed);
+            let r = (read - read_then) as f64 / dt;
+            let k = 1.0 - (-dt / RATE_OVER.as_secs_f64()).exp();
+            self.rate = Some(self.rate.map_or(r, |old| old + k * (r - old)));
+            self.measured = (now, read);
+        }
+        // measured over a second at least before it counts
+        let rate = self.rate.filter(|_| self.started.elapsed() >= Duration::from_secs(1));
+        self.pace = rate.and_then(|r| pace(r, self.fill()));
+        let Some(speed) = self.pace else {
+            self.due = None;
+            return;
+        };
+        let earliest = now.checked_sub(SLACK).unwrap_or(now);
+        let due = self.due.filter(|d| *d > earliest).unwrap_or(earliest) + Duration::from_secs_f64(n as f64 / speed);
+        self.due = Some(due);
+        if due > now {
+            std::thread::sleep(due - now);
+            self.held += now.elapsed();
         }
     }
 
@@ -97,7 +210,7 @@ impl Queue {
         let secs = self.last.elapsed().as_secs_f64().max(0.001);
         let rate = |b: u64| mib(b as f64 / secs);
         log!(
-            "read ahead: {} of {} queued ({}%); last {:.0} s: disk read {} ({}/s), tape took {} ({}/s); the tape waited for the disk {:.1} s, the disk for the tape {:.1} s",
+            "read ahead: {} of {} queued ({}%); last {:.0} s: disk read {} ({}/s), tape took {} ({}/s); the tape waited for the disk {:.1} s, the disk for the tape {:.1} s; {}, held back {:.1} s; ran empty {} times",
             mib(queued as f64),
             mib(self.capacity as f64),
             queued * 100 / self.capacity.max(1),
@@ -108,7 +221,15 @@ impl Queue {
             rate(self.taken - t0),
             (self.tape_waited - tw0).as_secs_f64(),
             disk_waited.saturating_sub(dw0).as_secs_f64(),
+            match self.pace {
+                Some(p) => format!("paced to {}/s", mib(p)),
+                None => "not paced".into(),
+            },
+            (self.held - self.last_held).as_secs_f64(),
+            self.dry - self.last_dry,
         );
+        self.last_held = self.held;
+        self.last_dry = self.dry;
         self.last = Instant::now();
         self.last_counts = (read, self.taken, self.tape_waited, disk_waited);
     }
@@ -119,12 +240,14 @@ impl Drop for Queue {
     fn drop(&mut self) {
         let secs = self.started.elapsed().as_secs_f64();
         log!(
-            "read ahead done: {} read, {} written in {:.1} s; the tape waited for the disk {:.1} s, the disk for the tape {:.1} s",
+            "read ahead done: {} read, {} written in {:.1} s; the tape waited for the disk {:.1} s, the disk for the tape {:.1} s; held back to pace {:.1} s; ran empty {} times",
             mib(self.stats.read.load(Ordering::Relaxed) as f64),
             mib(self.taken as f64),
             secs,
             self.tape_waited.as_secs_f64(),
             self.disk_waited().as_secs_f64(),
+            self.held.as_secs_f64(),
+            self.dry,
         );
     }
 }
@@ -169,10 +292,38 @@ impl Prefetch {
         let job = lto_scsi::log::current_job();
         let spawned = std::thread::Builder::new().name("read ahead".into()).spawn(move || {
             let _joined = lto_scsi::log::join_job(job);
-            read_all(files, &tx, &theirs)
+            // the writer knows when it's done, also when this panics
+            struct Finished(Arc<Stats>);
+            impl Drop for Finished {
+                fn drop(&mut self) {
+                    self.0.finished.store(true, Ordering::Release);
+                }
+            }
+            let finished = Finished(theirs);
+            read_all(files, &tx, &finished.0)
         });
         let now = Instant::now();
-        let queue = Queue { rx, done: false, stats, capacity: (slots * CHUNK) as u64, taken: 0, tape_waited: Duration::ZERO, started: now, last: now, last_counts: Default::default() };
+        let queue = Queue {
+            rx,
+            done: false,
+            stats,
+            capacity: (slots * CHUNK) as u64,
+            slots: slots as u64,
+            taken: 0,
+            tape_waited: Duration::ZERO,
+            started: now,
+            last: now,
+            last_counts: Default::default(),
+            rate: None,
+            measured: (now, 0),
+            pace: None,
+            due: None,
+            held: Duration::ZERO,
+            last_held: Duration::ZERO,
+            refilling: None,
+            dry: 0,
+            last_dry: 0,
+        };
         let mut queue = Box::new(queue);
         if let Err(e) = spawned {
             // no thread: an empty queue, each file then fails to open and
@@ -222,13 +373,13 @@ fn read_all(files: Vec<(usize, PathBuf)>, tx: &SyncSender<Msg>, stats: &Stats) {
         let opened = fs::File::open(&path).and_then(|f| f.metadata().map(|m| (f, m)));
         let mut f = match opened {
             Ok((f, m)) => {
-                if tx.send(Msg::Open(i, Ok(m))).is_err() {
+                if !send(tx, stats, Msg::Open(i, Ok(m))) {
                     return;
                 }
                 f
             }
             Err(e) => {
-                if tx.send(Msg::Open(i, Err(e))).is_err() {
+                if !send(tx, stats, Msg::Open(i, Err(e))) {
                     return;
                 }
                 continue;
@@ -250,7 +401,7 @@ fn read_all(files: Vec<(usize, PathBuf)>, tx: &SyncSender<Msg>, stats: &Stats) {
                 }
             }
             if let Some(e) = failed {
-                if tx.send(Msg::End(Err(e))).is_err() {
+                if !send(tx, stats, Msg::End(Err(e))) {
                     return;
                 }
                 break;
@@ -261,19 +412,26 @@ fn read_all(files: Vec<(usize, PathBuf)>, tx: &SyncSender<Msg>, stats: &Stats) {
                 stats.queued.fetch_add(n as u64, Ordering::Relaxed);
                 stats.read.fetch_add(n as u64, Ordering::Relaxed);
                 let began = Instant::now();
-                if tx.send(Msg::Data(buf)).is_err() {
+                if !send(tx, stats, Msg::Data(buf)) {
                     return;
                 }
                 stats.disk_waited_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             if n < CHUNK {
-                if tx.send(Msg::End(Ok(()))).is_err() {
+                if !send(tx, stats, Msg::End(Ok(()))) {
                     return;
                 }
                 break;
             }
         }
     }
+}
+
+/// A message into the queue, counted before it goes (the writer takes it
+/// off when it gets it); `false`: the writer is gone.
+fn send(tx: &SyncSender<Msg>, stats: &Stats, m: Msg) -> bool {
+    stats.messages.fetch_add(1, Ordering::Relaxed);
+    tx.send(m).is_ok()
 }
 
 /// One file's data, from the queue (or the disk).
@@ -305,6 +463,7 @@ impl Read for FileData<'_> {
             let How::Ahead(q) = &mut self.p.how else { unreachable!() };
             match q.recv() {
                 Some(Msg::Data(d)) => {
+                    q.pace(d.len());
                     q.taken += d.len() as u64;
                     self.chunk = d;
                     self.pos = 0;
@@ -323,6 +482,20 @@ impl Read for FileData<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pace keeps the queue about half full: the disk's speed at half,
+    /// faster fuller, slower emptier; nothing held back with the queue
+    /// nearly full or for a disk too slow to pace for.
+    #[test]
+    fn pace_follows_the_disk() {
+        let mb = 1024.0 * 1024.0;
+        assert_eq!(pace(78.0 * mb, 0.5), Some(78.0 * mb));
+        assert!(pace(78.0 * mb, 0.7).unwrap() > 78.0 * mb);
+        assert!(pace(78.0 * mb, 0.3).unwrap() < 78.0 * mb);
+        assert_eq!(pace(78.0 * mb, 0.0), Some(MIN_PACE));
+        assert_eq!(pace(78.0 * mb, 0.95), None);
+        assert_eq!(pace(20.0 * mb, 0.5), None);
+    }
 
     /// Files read ahead come back whole and in order, with a file that
     /// can't be opened in between and a file left unread skipped; with no

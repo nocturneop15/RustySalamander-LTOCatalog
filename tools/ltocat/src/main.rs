@@ -7,12 +7,12 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ltfs::Time;
 use lto_archive::{Answer, Archive, OnTape, ReadSink, Ui};
 use lto_catalog::place::{self, Settings};
 use lto_catalog::{Catalog, Tape};
-use lto_scsi::site::{Ejected, Holds, Places};
 use lto_scsi::library::Devices;
-use ltfs::Time;
+use lto_scsi::site::{Ejected, Holds, Places};
 
 const HELP: &str = "ltocat - LTO tape library with an offline LTFS catalog
 
@@ -410,14 +410,19 @@ impl Ui for Console {
     fn new_tape(&self, left: u64, places: &Places, problem: Option<lto_archive::NewTapeProblem>) -> Answer {
         match problem {
             Some(lto_archive::NewTapeProblem::NothingNew) => println!("No new tape showed up."),
-            Some(lto_archive::NewTapeProblem::HasData(b)) => println!("Tape {b} has files on it that may not be erased, so it isn't used. Take it out (or make it overwritable: ltocat tape {b} --overwritable yes)."),
+            Some(lto_archive::NewTapeProblem::HasData(b)) => {
+                println!("Tape {b} has files on it that may not be erased, so it isn't used. Take it out (or make it overwritable: ltocat tape {b} --overwritable yes).")
+            }
             Some(lto_archive::NewTapeProblem::Closed(b)) => println!("Tape {b} is set not to take new files (not appendable), so it isn't used. Take it out."),
             Some(lto_archive::NewTapeProblem::NothingAfterRescan) => println!("The libraries were scanned again, but none of their tapes can take the backup."),
             None => {}
         }
         let wher = if places.libraries.is_empty() { "into a drive".to_owned() } else { format!("into the mail slot of {}", places.libraries.join(" or ")) };
         let rescan = if places.libraries.is_empty() { "" } else { "r to scan the libraries again after changing a magazine, " };
-        let a = ask(&format!("The tapes are full; {} is still to back up. Put a new tape {wher} (a blank one is formatted after asking), then press Enter ({rescan}q to stop):", size(left)));
+        let a = ask(&format!(
+            "The tapes are full; {} is still to back up. Put a new tape {wher} (a blank one is formatted after asking), then press Enter ({rescan}q to stop):",
+            size(left)
+        ));
         if a.eq_ignore_ascii_case("q") {
             Answer::Cancel
         } else if a.eq_ignore_ascii_case("r") && !places.libraries.is_empty() {
@@ -475,7 +480,9 @@ impl Ui for Console {
     fn confirm_start_over(&self, t: &Tape, found: &OnTape) -> bool {
         match found {
             OnTape::Nothing => println!("Tape {} isn't formatted for LTFS, but the catalog still lists {} files ({}) on it.", t.barcode, t.files, size(t.bytes)),
-            OnTape::Volume { uuid, belongs_to: Some(o) } => println!("The cartridge loaded as {} says it is {}, but it holds the volume {uuid}, which the catalog has under tape {o}.", t.barcode, t.barcode),
+            OnTape::Volume { uuid, belongs_to: Some(o) } => {
+                println!("The cartridge loaded as {} says it is {}, but it holds the volume {uuid}, which the catalog has under tape {o}.", t.barcode, t.barcode)
+            }
             OnTape::Volume { uuid, belongs_to: None } => {
                 println!("Tape {} holds the volume {uuid}, but the catalog has another one for it ({} files, {}).", t.barcode, t.files, size(t.bytes))
             }
@@ -666,7 +673,9 @@ fn run(o: &Opts) -> Result<(), String> {
                 for el in &inv.drives {
                     let says = el.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(not identified)");
                     match lib.drives.iter().find(|d| d.element == el.address) {
-                        Some(d) => println!("  drive {:#06x} ({says}): used at {} serial {}, holds {}", el.address, d.name, d.serial.trim(), d.tape().unwrap_or_else(|| "nothing".into())),
+                        Some(d) => {
+                            println!("  drive {:#06x} ({says}): used at {} serial {}, holds {}", el.address, d.name, d.serial.trim(), d.tape().unwrap_or_else(|| "nothing".into()))
+                        }
                         None => println!("  drive {:#06x} ({says}): not used, no tape device on this computer", el.address),
                     }
                 }
@@ -782,7 +791,16 @@ fn run(o: &Opts) -> Result<(), String> {
             let a = archive(o)?;
             let ix = a.import(&o.args[1], &Console).map_err(e)?.ok_or("the tape holds no LTFS volume")?;
             let (n, s) = ix.totals();
-            println!("{}: {} ({}), generation {}, written {} by {}, {n} files, {}", o.args[1], ix.root.name, ix.volume_uuid, ix.generation, ix.update_time.format(), ix.creator, size(s));
+            println!(
+                "{}: {} ({}), generation {}, written {} by {}, {n} files, {}",
+                o.args[1],
+                ix.root.name,
+                ix.volume_uuid,
+                ix.generation,
+                ix.update_time.format(),
+                ix.creator,
+                size(s)
+            );
             if let Some(f) = o.args.get(2) {
                 fs::write(f, ix.to_xml()).map_err(|e| format!("{f}: {e}"))?;
                 println!("saved to {f}");
@@ -824,7 +842,11 @@ fn run(o: &Opts) -> Result<(), String> {
                 }
                 let t = c.tape(&b).map_err(|e| e.to_string())?.unwrap_or_else(|| Tape { barcode: b.clone(), ..Tape::default() });
                 let old = t.policy();
-                let new = lto_catalog::Policy { appendable: o.appendable.unwrap_or(old.appendable), overwritable: o.overwritable.unwrap_or(old.overwritable), retention_days: o.retention.unwrap_or(old.retention_days) };
+                let new = lto_catalog::Policy {
+                    appendable: o.appendable.unwrap_or(old.appendable),
+                    overwritable: o.overwritable.unwrap_or(old.overwritable),
+                    retention_days: o.retention.unwrap_or(old.retention_days),
+                };
                 if new != old {
                     c.set_policy(&b, new).map_err(|e| e.to_string())?;
                 }

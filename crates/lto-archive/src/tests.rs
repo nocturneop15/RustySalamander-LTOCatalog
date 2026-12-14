@@ -838,7 +838,9 @@ fn a_backup_writes_its_interim_index_where_chosen() {
     for interim_index in [InterimIndex::DataPartition, InterimIndex::BothPartitions] {
         let (sim, a) = small_library();
         let before = sim.count(LOCATE16);
-        let r = a.backup(&src, "Backup I\\interim", &["LTO001L5".into()], BackupOptions { archive_only: false, clear_archive: false, interim_index, ..Default::default() }, &NoUi).unwrap();
+        let r = a
+            .backup(&src, "Backup I\\interim", &["LTO001L5".into()], BackupOptions { archive_only: false, clear_archive: false, interim_index, ..Default::default() }, &NoUi)
+            .unwrap();
         assert_eq!(r.written().0, 6, "{r:?}");
         locates.push(sim.count(LOCATE16) - before);
         // the catalog's index is the tape's, and the files read back
@@ -953,8 +955,7 @@ fn a_backup_fills_three_ticked_tapes_in_one_drive() {
     lto_scsi::log::close();
     let text = fs::read_to_string(&file).unwrap();
     let mine: Vec<&str> = text.lines().filter(|l| l.contains("three_ticked") && l.contains("OUT OF DATE")).collect();
-    assert!(mine.is_empty(), "{}", mine.join("
-"));
+    assert!(mine.is_empty(), "{}", mine.join("\n"));
 }
 
 /// A cartridge in the drive that holds another tape's volume than the one
@@ -1180,7 +1181,8 @@ fn a_backup_goes_on_after_a_tape_fails() {
     }
     // stopping instead: the report says why
     let src2 = backup_source("failover-stop", 2, 1024 * 1024);
-    let r = a.backup(&src2, r"Backup T\stop", &["LTO001L5".into()], BackupOptions { archive_only: false, clear_archive: true, ..Default::default() }, &DamageUi::default()).unwrap();
+    let r =
+        a.backup(&src2, r"Backup T\stop", &["LTO001L5".into()], BackupOptions { archive_only: false, clear_archive: true, ..Default::default() }, &DamageUi::default()).unwrap();
     assert!(r.error.is_some() && !r.cancelled, "{r:?}");
     assert_eq!(r.failed_tapes.len(), 1);
     let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&src2));
@@ -1776,7 +1778,15 @@ struct PoolUi {
 
 impl PoolUi {
     fn new(sim: &SimLibrary) -> PoolUi {
-        PoolUi { sim: sim.clone(), shelf: Mutex::new(Vec::new()), skip_missing: false, overwrite: Answer::Retry, missing: Mutex::new(Vec::new()), overwritten: Mutex::new(Vec::new()), new_tapes: Mutex::new(0) }
+        PoolUi {
+            sim: sim.clone(),
+            shelf: Mutex::new(Vec::new()),
+            skip_missing: false,
+            overwrite: Answer::Retry,
+            missing: Mutex::new(Vec::new()),
+            overwritten: Mutex::new(Vec::new()),
+            new_tapes: Mutex::new(0),
+        }
     }
 }
 
@@ -2300,7 +2310,11 @@ fn a_rescan_finding_nothing_says_so() {
         fn new_tape(&self, _: u64, _: &Places, problem: Option<NewTapeProblem>) -> Answer {
             let mut asked = self.0.lock().unwrap();
             asked.push(format!("{problem:?}"));
-            if asked.len() == 1 { Answer::Rescan } else { Answer::Cancel }
+            if asked.len() == 1 {
+                Answer::Rescan
+            } else {
+                Answer::Cancel
+            }
         }
         // the four blank tapes LTO003L5… found by the rescan: kept
         fn confirm_format(&self, _: &str) -> Answer {

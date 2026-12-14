@@ -677,9 +677,7 @@ impl Catalog {
             }
         }
         let like = if p.is_empty() { "%".to_string() } else { format!("{}\\%", p.replace('!', "!!").replace('%', "!%").replace('_', "!_")) };
-        let mut st = self.db.prepare_cached(
-            "SELECT parent, name, size FROM entries WHERE tape = ?1 AND dir = 0 AND (parent = ?2 OR parent LIKE ?3 ESCAPE '!')",
-        )?;
+        let mut st = self.db.prepare_cached("SELECT parent, name, size FROM entries WHERE tape = ?1 AND dir = 0 AND (parent = ?2 OR parent LIKE ?3 ESCAPE '!')")?;
         let rows = st.query_map(params![barcode, p, like], |r| {
             let (parent, name, size): (String, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
             Ok((if parent.is_empty() { name } else { format!("{parent}\\{name}") }, size as u64))
@@ -739,7 +737,13 @@ impl Catalog {
         )?;
         let rows = st.query_map(params![what.like(), tape, limit as i64], |r| {
             let (tape, parent, name): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let entry = Entry { name: name.clone(), dir: r.get::<_, i64>(3)? != 0, size: r.get::<_, i64>(4)? as u64, modified: Time { secs: r.get(5)?, nanos: r.get::<_, i64>(6)? as u32 }, readonly: r.get::<_, i64>(7)? != 0 };
+            let entry = Entry {
+                name: name.clone(),
+                dir: r.get::<_, i64>(3)? != 0,
+                size: r.get::<_, i64>(4)? as u64,
+                modified: Time { secs: r.get(5)?, nanos: r.get::<_, i64>(6)? as u32 },
+                readonly: r.get::<_, i64>(7)? != 0,
+            };
             Ok(Found { tape, path: if parent.is_empty() { name } else { format!("{parent}\\{name}") }, entry })
         })?;
         rows.collect()
@@ -786,7 +790,18 @@ mod tests {
         let now = Time::now();
         ix.make_dirs("filmy\\1987", now).unwrap();
         for name in ["Arabesky 1080p.mkv", "arabesky.srt", "100%_hotovo.txt"] {
-            let f = File { name: name.into(), length: 5, readonly: false, open_for_write: false, times: Times::all(now), uid: ix.next_uid(), xattrs: Vec::new(), extents: Vec::new(), symlink: None, extra: Vec::new() };
+            let f = File {
+                name: name.into(),
+                length: 5,
+                readonly: false,
+                open_for_write: false,
+                times: Times::all(now),
+                uid: ix.next_uid(),
+                xattrs: Vec::new(),
+                extents: Vec::new(),
+                symlink: None,
+                extra: Vec::new(),
+            };
             ix.put("filmy\\1987", Node::File(f), now).unwrap();
         }
         c.import("LTO001L5", &ix, None, None, false).unwrap();
@@ -800,7 +815,18 @@ mod tests {
     }
 
     fn file(name: &str, len: u64) -> Node {
-        Node::File(File { name: name.into(), length: len, readonly: false, open_for_write: false, times: Times::all(Time { secs: 100, nanos: 5 }), uid: 0, xattrs: vec![], extents: vec![], symlink: None, extra: vec![] })
+        Node::File(File {
+            name: name.into(),
+            length: len,
+            readonly: false,
+            open_for_write: false,
+            times: Times::all(Time { secs: 100, nanos: 5 }),
+            uid: 0,
+            xattrs: vec![],
+            extents: vec![],
+            symlink: None,
+            extra: vec![],
+        })
     }
 
     #[test]

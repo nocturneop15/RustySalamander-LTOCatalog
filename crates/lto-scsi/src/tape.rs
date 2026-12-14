@@ -401,10 +401,7 @@ impl TapeDrive {
     /// Remaining and maximum capacity of `partition`, in bytes (from MAM).
     pub fn capacity(&mut self, partition: u8) -> Result<(Option<u64>, Option<u64>)> {
         let mib = 1024 * 1024;
-        Ok((
-            self.read_number_attribute(partition, attr::REMAINING_CAPACITY)?.map(|v| v * mib),
-            self.read_number_attribute(partition, attr::MAXIMUM_CAPACITY)?.map(|v| v * mib),
-        ))
+        Ok((self.read_number_attribute(partition, attr::REMAINING_CAPACITY)?.map(|v| v * mib), self.read_number_attribute(partition, attr::MAXIMUM_CAPACITY)?.map(|v| v * mib)))
     }
 
     /// The TapeAlert flags the drive raised since they were last read

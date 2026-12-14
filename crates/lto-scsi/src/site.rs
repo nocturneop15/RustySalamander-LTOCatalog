@@ -176,7 +176,12 @@ pub(crate) fn drives_with_serials(drives: Vec<Box<dyn Transport>>, notes: &mut V
         match d.serial_number() {
             Ok(s) => {
                 if let Some((_, first)) = found.iter().find(|(f, _)| !s.trim().is_empty() && f.trim() == s.trim()) {
-                    notes.push(format!("{} is the same drive as {} (serial number {}), seen a second time (a second port or path); it is used once", d.describe(), first.describe(), s.trim()));
+                    notes.push(format!(
+                        "{} is the same drive as {} (serial number {}), seen a second time (a second port or path); it is used once",
+                        d.describe(),
+                        first.describe(),
+                        s.trim()
+                    ));
                     continue;
                 }
                 found.push((s, d))
@@ -223,7 +228,14 @@ impl Site {
         }
         let standalone: Vec<Standalone> = found
             .into_iter()
-            .map(|(serial, drive)| Standalone { name: drive.describe(), serial, holds: Mutex::new(Holds::Empty), known: Mutex::new(None), ejected: Mutex::new(false), state: Mutex::new(DriveState::new(drive)) })
+            .map(|(serial, drive)| Standalone {
+                name: drive.describe(),
+                serial,
+                holds: Mutex::new(Holds::Empty),
+                known: Mutex::new(None),
+                ejected: Mutex::new(false),
+                state: Mutex::new(DriveState::new(drive)),
+            })
             .collect();
         if libraries.iter().all(|l| l.drives.is_empty()) && standalone.is_empty() {
             let why = if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) };

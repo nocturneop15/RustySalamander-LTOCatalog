@@ -640,7 +640,8 @@ impl<'d> Volume<'d> {
                 break;
             }
         }
-        let extents = if total > 0 { vec![Extent { file_offset: 0, partition: self.label.data_partition, start_block: start, byte_offset: 0, byte_count: total }] } else { Vec::new() };
+        let extents =
+            if total > 0 { vec![Extent { file_offset: 0, partition: self.label.data_partition, start_block: start, byte_offset: 0, byte_count: total }] } else { Vec::new() };
         Ok((extents, total))
     }
 

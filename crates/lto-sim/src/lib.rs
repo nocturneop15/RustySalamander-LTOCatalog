@@ -202,7 +202,19 @@ impl SimLibrary {
             slots[i] = Some(Cart::new(b, cfg.capacity));
         }
         let drives = (0..cfg.drives)
-            .map(|i| Drive { serial: drive_serial(cfg.id, i), cart: None, from: None, loaded: false, part: 0, pos: 0, unit_attention: false, compression: true, prevent: false, pending: None, alerts: 0 })
+            .map(|i| Drive {
+                serial: drive_serial(cfg.id, i),
+                cart: None,
+                from: None,
+                loaded: false,
+                part: 0,
+                pos: 0,
+                unit_attention: false,
+                compression: true,
+                prevent: false,
+                pending: None,
+                alerts: 0,
+            })
             .collect();
         let state = State {
             slots,
@@ -836,7 +848,11 @@ fn tape_cmd(d: &mut Drive, cdb: &[u8], data: Data<'_>, ew: u64, min_part: u64) -
                     if v.len() == want {
                         good(n)
                     } else {
-                        Ok(Reply { status: CHECK_CONDITION, sense: Some(Sense { ili: true, info: Some(want as i64 - v.len() as i64), ..Sense::new(key::NO_SENSE, 0, 0) }), transferred: n })
+                        Ok(Reply {
+                            status: CHECK_CONDITION,
+                            sense: Some(Sense { ili: true, info: Some(want as i64 - v.len() as i64), ..Sense::new(key::NO_SENSE, 0, 0) }),
+                            transferred: n,
+                        })
                     }
                 }
             }

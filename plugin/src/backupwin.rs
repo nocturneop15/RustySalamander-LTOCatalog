@@ -12,7 +12,8 @@ use sal_window::egui::{self, RichText, ViewportCommand};
 use sal_window::{Content, Windows};
 
 /// What a job's retention does (the dialog and the form say it).
-pub(crate) const RETENTION_TEXT: &str = n_("Each tape written keeps its data at least this long (a longer retention it has stays): it isn't erased until then, and becomes overwritable by itself afterwards.");
+pub(crate) const RETENTION_TEXT: &str =
+    n_("Each tape written keeps its data at least this long (a longer retention it has stays): it isn't erased until then, and becomes overwritable by itself afterwards.");
 
 /// The window's width, in points.
 pub const WIDTH: f32 = 640.0;
@@ -120,7 +121,8 @@ pub(crate) fn sure_fill(dark: bool) -> egui::Color32 {
 }
 
 /// What a green tape means.
-pub(crate) const SURE_TEXT: &str = n_("Green: the libraries' barcodes were rescanned, and when the tape was last loaded it held just what the catalog has for it; it hasn't left the library since.");
+pub(crate) const SURE_TEXT: &str =
+    n_("Green: the libraries' barcodes were rescanned, and when the tape was last loaded it held just what the catalog has for it; it hasn't left the library since.");
 
 /// What the dialog was given: the files and folders (those selected in the
 /// panel, or its folder), and the tapes.
@@ -161,7 +163,16 @@ impl Choice {
         };
         let verify = self.verify || self.archive;
         // a name without the date is meant to be backed up into again
-        BackupOptions { archive_only: self.archive_only, clear_archive: self.clear, interim_index, verify, delete, read_ahead, replace: !self.dated, retention_days: self.retention_days }
+        BackupOptions {
+            archive_only: self.archive_only,
+            clear_archive: self.clear,
+            interim_index,
+            verify,
+            delete,
+            read_ahead,
+            replace: !self.dated,
+            retention_days: self.retention_days,
+        }
     }
 }
 
@@ -545,7 +556,18 @@ mod tests {
     /// files whatever the delete choice says.
     #[test]
     fn the_options_follow_the_choice() {
-        let c = Choice { archive: true, archive_only: false, clear: true, verify: false, delete: DeleteMode::AutoChecked, name: String::new(), dated: true, retention_days: 0, items: vec![], tapes: vec![] };
+        let c = Choice {
+            archive: true,
+            archive_only: false,
+            clear: true,
+            verify: false,
+            delete: DeleteMode::AutoChecked,
+            name: String::new(),
+            dated: true,
+            retention_days: 0,
+            items: vec![],
+            tapes: vec![],
+        };
         let o = c.options(InterimIndex::DataPartition, 0);
         assert!(o.verify && o.delete == DeleteSource::Auto && o.retention_days == 0);
         assert_eq!(Choice { retention_days: 365, ..c.clone() }.options(InterimIndex::DataPartition, 0).retention_days, 365);

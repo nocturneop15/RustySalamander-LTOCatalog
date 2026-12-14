@@ -17,8 +17,8 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::sync::{Arc, Mutex, Weak};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::library::Devices;
@@ -115,7 +115,9 @@ impl Drop for Handle {
 
 fn open(path: &str) -> io::Result<Handle> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) };
+    let h = unsafe {
+        CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
     if h == INVALID_HANDLE_VALUE {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("{path}: {e}")));
@@ -219,7 +221,8 @@ impl Transport for DeviceTransport {
         s.spt.data_transfer_length = len as u32;
         s.spt.data_buffer = if len > 0 { buf.ptr as *mut c_void } else { std::ptr::null_mut() };
         s.spt.timeout_value = timeout_s;
-        ioctl(&self.h, IOCTL_SCSI_PASS_THROUGH_DIRECT, &mut s as *mut _ as *mut c_void, size_of::<DirectWithSense>()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.name)))?;
+        ioctl(&self.h, IOCTL_SCSI_PASS_THROUGH_DIRECT, &mut s as *mut _ as *mut c_void, size_of::<DirectWithSense>())
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.name)))?;
         let got = (s.spt.data_transfer_length as usize).min(len);
         if let Data::In(b) = data {
             b[..got].copy_from_slice(&buf.slice(len)[..got]);
@@ -497,7 +500,10 @@ impl Devices for WindowsDevices {
             }
         }
         if out.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no tape drive was found (\\\\.\\Tape0 …); is the tape driver installed, and does the program run as administrator?"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no tape drive was found (\\\\.\\Tape0 …); is the tape driver installed, and does the program run as administrator?",
+            ));
         }
         Ok(out)
     }

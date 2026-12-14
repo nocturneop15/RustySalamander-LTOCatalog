@@ -235,7 +235,8 @@ impl Changer {
                 match (scanned, i < last) {
                     (true, _) => "",
                     (false, true) => "; that quick, it didn't scan the slots: the next way",
-                    (false, false) => "; that quick, it didn't scan the slots now (libraries scan a magazine or the slots when a door or magazine is closed, and keep what they read)",
+                    (false, false) =>
+                        "; that quick, it didn't scan the slots now (libraries scan a magazine or the slots when a door or magazine is closed, and keep what they read)",
                 }
             );
             if scanned {
@@ -439,8 +440,26 @@ mod tests {
     #[test]
     fn element_status_round_trip() {
         let els = vec![
-            Element { kind: Kind::Drive, address: 0x100, full: true, barcode: Some("ABC123L5".into()), source: Some(0x1003), exception: false, accessible: true, device_id: Some("IBM     ULT3580-HH5     1068000001".into()) },
-            Element { kind: Kind::Drive, address: 0x101, full: false, barcode: None, source: None, exception: false, accessible: true, device_id: Some("IBM     ULT3580-HH5     1068000002".into()) },
+            Element {
+                kind: Kind::Drive,
+                address: 0x100,
+                full: true,
+                barcode: Some("ABC123L5".into()),
+                source: Some(0x1003),
+                exception: false,
+                accessible: true,
+                device_id: Some("IBM     ULT3580-HH5     1068000001".into()),
+            },
+            Element {
+                kind: Kind::Drive,
+                address: 0x101,
+                full: false,
+                barcode: None,
+                source: None,
+                exception: false,
+                accessible: true,
+                device_id: Some("IBM     ULT3580-HH5     1068000002".into()),
+            },
         ];
         let b = build_element_status(Kind::Drive, &els, true);
         assert_eq!(parse_element_status(&b).unwrap(), els);
