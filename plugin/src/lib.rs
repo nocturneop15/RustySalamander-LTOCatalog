@@ -1376,9 +1376,16 @@ impl LtoCatalog {
                 if usable.is_empty() {
                     setup.tapes_note = Some(tr("No LTFS tape is in a library or drive now: new tapes are asked for."));
                 }
+                let now = Time::now();
                 setup.tapes = usable
                     .iter()
-                    .map(|t| backupwin::TapeChoice { barcode: t.barcode.clone(), label: tape_label(t), ticked: chosen.contains(&t.barcode.to_uppercase()), sure: a.sure_of(t) })
+                    .map(|t| backupwin::TapeChoice {
+                        barcode: t.barcode.clone(),
+                        label: tape_label(t),
+                        ticked: chosen.contains(&t.barcode.to_uppercase()),
+                        sure: a.sure_of(t),
+                        overwritable: t.may_overwrite(now).is_ok(),
+                    })
                     .collect();
             }
             Err(e) => setup.tapes_note = Some(io_err(e).to_string()),

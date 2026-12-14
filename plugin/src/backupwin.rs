@@ -1,5 +1,6 @@
 //! The Back up or archive dialog, in a window the program draws: what to
-//! do, the options, deleting (an archive), the files and folders, the tapes.
+//! do, its name, the options and deleting (an archive) at the top; under
+//! them the files and folders on the left and the tapes on the right.
 //! The command's thread waits for the choice, then runs the job (its steps
 //! and Cancel in the status bar).
 
@@ -15,12 +16,18 @@ use sal_window::{Content, Windows};
 pub(crate) const RETENTION_TEXT: &str =
     n_("Each tape written keeps its data at least this long (a longer retention it has stays): it isn't erased until then, and becomes overwritable by itself afterwards.");
 
-/// The window's width, in points.
-pub const WIDTH: f32 = 640.0;
-/// The lists of files and folders, and of tapes, scroll past this height.
-const LIST_HEIGHT: f32 = 120.0;
-/// Room for the date's tick box beside the name.
-const NAME_ROW_CHECK: f32 = 230.0;
+/// The window's width, in points: two columns, what to back up on the left
+/// and the tapes on the right, under what to do and how.
+pub const WIDTH: f32 = 1120.0;
+/// The lists of files and folders, and of tapes: as tall as the window
+/// leaves room for, at least [`MIN_LIST_HEIGHT`].
+const LIST_HEIGHT: f32 = 300.0;
+const MIN_LIST_HEIGHT: f32 = 80.0;
+/// The window's first height (less where the screen is smaller), and the
+/// smallest it can be made.
+const HEIGHT: f32 = 900.0;
+const MIN_WIDTH: f32 = 900.0;
+const MIN_HEIGHT: f32 = 600.0;
 
 /// The folder on the tapes when no name is given (as before names could
 /// be chosen; not translated: it is a folder on the tapes).
@@ -112,6 +119,21 @@ pub struct TapeChoice {
     pub ticked: bool,
     /// The catalog is sure about it (`Archive::sure_of`): shown green.
     pub sure: bool,
+    /// What it holds may be erased (`Tape::may_overwrite`: overwritable,
+    /// its retention ran out, or no files): *Tick the overwritable* ticks
+    /// it.
+    pub overwritable: bool,
+}
+
+/// What *Tick the overwritable* does.
+pub(crate) const OVERWRITABLE_TEXT: &str = n_("Ticks every tape whose data may be erased (overwritable, past its retention, or empty) and unticks the others. The backup adds to what is on the ticked tapes; it doesn't erase them.");
+
+/// *Tick the overwritable*: those whose data may be erased ticked, the
+/// others not.
+fn tick_overwritable(tapes: &mut [TapeChoice]) {
+    for t in tapes {
+        t.ticked = t.overwritable;
+    }
 }
 
 /// The tint behind a tape the catalog is sure about: the green of the
@@ -193,6 +215,8 @@ struct BackupWin {
     items: Vec<(PathBuf, bool, bool)>,
     tapes: Vec<TapeChoice>,
     tapes_note: Option<String>,
+    /// How tall the lists of files and of tapes are (both the same).
+    list_height: f32,
     /// Why Start can't start yet.
     error: Option<String>,
     /// The Browse dialog is open (on a thread of its own): what was chosen.
@@ -220,6 +244,7 @@ impl BackupWin {
             items: setup.items.into_iter().map(|p| (p.clone(), true, p.is_dir())).collect(),
             tapes: setup.tapes,
             tapes_note: setup.tapes_note,
+            list_height: LIST_HEIGHT,
             error: None,
             browsing: None,
             tx: Some(tx),
@@ -279,7 +304,7 @@ impl Drop for BackupWin {
     }
 }
 
-/// A section's title over its group box.
+/// A section's title over its group box, as tall as its content.
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(sal_ui::layout::GAP);
     ui.label(RichText::new(title).strong());
@@ -290,13 +315,42 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// Two columns of the same width, `width` together: `add` with 0 for the
+/// left one, then 1 for the right one.
+fn halves(ui: &mut egui::Ui, width: f32, mut add: impl FnMut(&mut egui::Ui, usize)) {
+    let gap = sal_ui::layout::GAP;
+    let half = ((width - gap) / 2.0).floor();
+    ui.horizontal_top(|ui| {
+        for side in [0, 1] {
+            if side == 1 {
+                ui.add_space(gap);
+            }
+            ui.allocate_ui_with_layout(egui::vec2(half, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(half);
+                add(ui, side);
+            });
+        }
+    });
+}
+
+/// A list's scrolling box: always `height` tall and as wide as there is
+/// room, so the files and the tapes side by side are the same size.
+fn list_box(ui: &mut egui::Ui, id: &str, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none().stroke(ui.visuals().widgets.noninteractive.bg_stroke).inner_margin(4.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(id).min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    });
+}
+
 impl Content for BackupWin {
     fn title(&self) -> String {
         self.title.clone()
     }
 
     fn show(&mut self, ctx: &egui::Context) -> bool {
-        use sal_ui::layout::{GAP_SMALL, MARGIN};
+        use sal_ui::layout::GAP_SMALL;
         self.shown = true;
         if let Some(rx) = &self.browsing {
             if let Ok(chosen) = rx.try_recv() {
@@ -309,15 +363,17 @@ impl Content for BackupWin {
         let busy = self.browsing.is_some();
         if !self.dialog_set {
             self.dialog_set = true;
-            ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-            ctx.send_viewport_cmd(ViewportCommand::EnableButtons { close: true, minimized: false, maximize: false });
+            // resizable: the lists of files and tapes take what it gains;
+            // first as tall as the screen leaves room for
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(ViewportCommand::EnableButtons { close: true, minimized: false, maximize: true });
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(MIN_WIDTH, MIN_HEIGHT)));
+            let tall = ctx.input(|i| i.viewport().monitor_size).map_or(HEIGHT, |m| (m.y - 160.0).clamp(MIN_HEIGHT, HEIGHT));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(WIDTH, tall)));
         }
         let mut start = !busy && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut cancel = false;
         let mut browse = false;
-        // never taller than the screen: room for the title bar, the buttons
-        // and the taskbar
-        let cap = ctx.input(|i| i.viewport().monitor_size).map(|m| (m.y - 240.0).max(300.0)).unwrap_or(f32::INFINITY);
         // the name follows Back up / Archive until it is edited
         if !self.name_edited {
             self.name = default_name(self.archive).into();
@@ -330,65 +386,98 @@ impl Content for BackupWin {
             }
             Err(e) => e,
         };
-        let height = egui::CentralPanel::default().frame(sal_ui::layout::dialog_frame(&ctx.style())).show(ctx, |ui| {
-            let room = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 100_000.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(room), |ui| {
-                // taller than the screen (a large font): the sections scroll,
-                // the buttons stay
-                egui::ScrollArea::vertical().id_salt("form").max_height(cap).auto_shrink([false, true]).show(ui, |ui| ui.add_enabled_ui(!busy, |ui| {
+        let frame = sal_ui::layout::dialog_frame(&ctx.style());
+        // the buttons at the bottom, with the note on the pool and why Start
+        // can't start
+        egui::TopBottomPanel::bottom("buttons").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.label(RichText::new(tr(crate::POOL_TEXT)).weak());
+            if let Some(e) = &self.error {
+                ui.add_space(GAP_SMALL);
+                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+            }
+            sal_ui::layout::before_buttons(ui);
+            ui.add_enabled_ui(!busy, |ui| match sal_ui::layout::buttons(ui, &[(&tr("Start"), ""), (&tr("Cancel"), "")], Some(0)) {
+                Some(0) => start = true,
+                Some(_) => cancel = true,
+                None => {}
+            });
+        });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            // the panel as the window makes it (what is put in it can
+            // stretch the rectangle the content gets)
+            let (width, bottom) = (ui.available_width(), ui.max_rect().bottom());
+            ui.add_enabled_ui(!busy, |ui| {
                     sal_ui::layout::controls(ui);
-                    section(ui, &tr("Do"), |ui| {
-                        ui.radio_value(&mut self.archive, false, tr("Back up: the files stay on disk"));
-                        ui.radio_value(&mut self.archive, true, tr("Archive: the files will be deleted from their original location once they are on the tapes"));
+                    // what to do and how, above, each box just as tall as it
+                    // needs; under them what to back up on the left and the
+                    // tapes on the right, the same size, taking the room left
+                    halves(ui, width, |ui, side| match side {
+                        0 => section(ui, &tr("Do"), |ui| {
+                            ui.radio_value(&mut self.archive, false, tr("Back up: the files stay on disk"));
+                            ui.radio_value(&mut self.archive, true, tr("Archive: the files will be deleted from their original location once they are on the tapes"));
+                        }),
+                        _ => section(ui, &tr("Name"), |ui| {
+                            // the name and the date on one row: the date's box
+                            // first, from the right, the name in what is left
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.checkbox(&mut self.dated, tr("Append the date and time"));
+                                let field = ui.add(sal_ui::layout::text_field(&mut self.name).desired_width(ui.available_width().max(120.0))).on_hover_text(tr("The folder on the tapes (\\ makes folders in it)"));
+                                if field.changed() {
+                                    self.name_edited = true;
+                                    self.error = None;
+                                }
+                            });
+                            ui.label(RichText::new(&preview).weak());
+                        }),
                     });
-                    section(ui, &tr("Name"), |ui| {
-                        // the name and the date on one row
-                        ui.horizontal(|ui| {
-                            let room = (ui.available_width() - NAME_ROW_CHECK).max(120.0);
-                            let field = ui.add(sal_ui::layout::text_field(&mut self.name).desired_width(room)).on_hover_text(tr("The folder on the tapes (\\ makes folders in it)"));
-                            if field.changed() {
-                                self.name_edited = true;
-                                self.error = None;
+                    halves(ui, width, |ui, side| match side {
+                        0 => section(ui, &tr("Options"), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut self.archive_only, false, tr("All files"));
+                                ui.radio_value(&mut self.archive_only, true, tr("Only files with the Archive attribute"));
+                            });
+                            ui.checkbox(&mut self.clear, tr("Clear the Archive attribute of the files backed up"));
+                            // an archive deletes only what was read back the same:
+                            // the check is on, and stays on
+                            let forced = self.archive;
+                            if forced {
+                                self.verify = true;
                             }
-                            ui.checkbox(&mut self.dated, tr("Append the date and time"));
-                        });
-                        ui.label(RichText::new(&preview).weak());
+                            ui.add_enabled(!forced, egui::Checkbox::new(&mut self.verify, tr("Check the data right after it is written: each tape's files are read back and compared with the files on disk")));
+                            ui.horizontal(|ui| {
+                                ui.label(tr("Keep the data on the tapes for"));
+                                if ui.add(sal_ui::layout::text_field(&mut self.retention).desired_width(60.0)).on_hover_text(tr(RETENTION_TEXT)).changed() {
+                                    self.error = None;
+                                }
+                                ui.label(tr("days (0: as each tape's settings say)")).on_hover_text(tr(RETENTION_TEXT));
+                            });
+                        }),
+                        _ => section(ui, &tr("Delete"), |ui| {
+                            let gone = tr("Deleted for good, not moved to the Recycle Bin, and so are the folders left empty. A file that wasn't read back the same, or changed meanwhile, stays.");
+                            ui.add_enabled_ui(self.archive, |ui| {
+                                ui.radio_value(&mut self.delete, DeleteMode::AutoChecked, tr("Delete without asking, once the data is checked")).on_hover_text(&gone);
+                                ui.radio_value(&mut self.delete, DeleteMode::Ask, tr("Ask before deleting, once everything is written and checked")).on_hover_text(&gone);
+                                ui.label(RichText::new(gone.as_str()).weak().small());
+                            });
+                        }),
                     });
-                    section(ui, &tr("Options"), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.archive_only, false, tr("All files"));
-                            ui.radio_value(&mut self.archive_only, true, tr("Only files with the Archive attribute"));
-                        });
-                        ui.checkbox(&mut self.clear, tr("Clear the Archive attribute of the files backed up"));
-                        // an archive deletes only what was read back the same:
-                        // the check is on, and stays on
-                        let forced = self.archive;
-                        if forced {
-                            self.verify = true;
-                        }
-                        ui.add_enabled(!forced, egui::Checkbox::new(&mut self.verify, tr("Check the data right after it is written: each tape's files are read back and compared with the files on disk")));
-                        ui.add_space(GAP_SMALL);
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Keep the data on the tapes for"));
-                            if ui.add(sal_ui::layout::text_field(&mut self.retention).desired_width(60.0)).on_hover_text(tr(RETENTION_TEXT)).changed() {
-                                self.error = None;
-                            }
-                            ui.label(tr("days (0: as each tape's settings say)")).on_hover_text(tr(RETENTION_TEXT));
-                        });
-                    });
-                    section(ui, &tr("Delete"), |ui| {
-                        ui.add_enabled_ui(self.archive, |ui| {
-                            ui.radio_value(&mut self.delete, DeleteMode::AutoChecked, tr("Delete without asking, once the data is checked"));
-                            ui.radio_value(&mut self.delete, DeleteMode::Ask, tr("Ask before deleting, once everything is written and checked"));
+                    // the lists take the height left: next time as much
+                    // taller (or shorter) as this time they left over
+                    let list = self.list_height;
+                        halves(ui, width, |ui, side| match side {
+                        0 => section(ui, &tr("Files and folders"), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button(tr("Browse…")).clicked() {
+                                    browse = true;
+                                }
+                                let n = self.items.iter().filter(|(_, on, _)| *on).count();
+                                ui.label(RichText::new(trf("{n} of {total} ticked", &[("n", &n), ("total", &self.items.len())])).weak());
+                            });
                             ui.add_space(GAP_SMALL);
-                            ui.label(RichText::new(tr("Deleted for good, not moved to the Recycle Bin, and so are the folders left empty. A file that wasn't read back the same, or changed meanwhile, stays.")).weak());
-                        });
-                    });
-                    section(ui, &tr("Files and folders"), |ui| {
-                        if self.items.is_empty() {
-                            ui.label(RichText::new(tr("Nothing yet: add files or folders with Browse…")).weak());
-                        } else {
-                            egui::ScrollArea::vertical().id_salt("items").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+                            list_box(ui, "items", list, |ui| {
+                                if self.items.is_empty() {
+                                    ui.label(RichText::new(tr("Nothing yet: add files or folders with Browse…")).weak());
+                                }
                                 for (p, on, dir) in &mut self.items {
                                     let shown = if *dir { format!("{}\\", p.display().to_string().trim_end_matches('\\')) } else { p.display().to_string() };
                                     if ui.checkbox(on, shown).changed() {
@@ -396,19 +485,28 @@ impl Content for BackupWin {
                                     }
                                 }
                             });
-                        }
-                        ui.add_space(GAP_SMALL);
-                        if ui.button(tr("Browse…")).clicked() {
-                            browse = true;
-                        }
-                    });
-                    section(ui, &tr("Tapes"), |ui| {
-                        ui.label(tr("Tapes to use, filled in barcode order:"));
-                        if let Some(n) = &self.tapes_note {
-                            ui.label(RichText::new(n).weak());
-                        }
-                        if !self.tapes.is_empty() {
-                            egui::ScrollArea::vertical().id_salt("tapes").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+                        }),
+                        _ => section(ui, tr("Tapes to use, filled in barcode order:").trim_end_matches(':'), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(!self.tapes.is_empty(), |ui| {
+                                    if ui.button(tr("Tick the overwritable")).on_hover_text(tr(OVERWRITABLE_TEXT)).clicked() {
+                                        tick_overwritable(&mut self.tapes);
+                                    }
+                                    if ui.button(tr("Tick all")).clicked() {
+                                        self.tapes.iter_mut().for_each(|t| t.ticked = true);
+                                    }
+                                    if ui.button(tr("Untick all")).clicked() {
+                                        self.tapes.iter_mut().for_each(|t| t.ticked = false);
+                                    }
+                                });
+                                let n = self.tapes.iter().filter(|t| t.ticked).count();
+                                ui.label(RichText::new(trf("{n} of {total} ticked", &[("n", &n), ("total", &self.tapes.len())])).weak());
+                            });
+                            ui.add_space(GAP_SMALL);
+                            list_box(ui, "tapes", list, |ui| {
+                                if let Some(n) = &self.tapes_note {
+                                    ui.label(RichText::new(n).weak());
+                                }
                                 for t in &mut self.tapes {
                                     if t.sure {
                                         egui::Frame::none().fill(sure_fill(ui.visuals().dark_mode)).show(ui, |ui| {
@@ -420,31 +518,17 @@ impl Content for BackupWin {
                                     }
                                 }
                             });
-                        }
+                        }),
                     });
-                    ui.add_space(GAP_SMALL);
-                    ui.label(RichText::new(tr(crate::POOL_TEXT)).weak());
-                }));
-                if let Some(e) = &self.error {
-                    ui.add_space(GAP_SMALL);
-                    ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
-                }
-                sal_ui::layout::before_buttons(ui);
-                ui.add_enabled_ui(!busy, |ui| match sal_ui::layout::buttons(ui, &[(&tr("Start"), ""), (&tr("Cancel"), "")], Some(0)) {
-                    Some(0) => start = true,
-                    Some(_) => cancel = true,
-                    None => {}
-                });
-            })
-            .response
-            .rect
-            .height()
+                    // below 0 when it doesn't fit (the room left says 0 then)
+                    let spare = bottom - ui.min_rect().bottom();
+                    let fits = (list + spare).max(MIN_LIST_HEIGHT).floor();
+                    if (fits - list).abs() >= 1.0 {
+                        self.list_height = fits;
+                        ui.ctx().request_repaint();
+                    }
+            });
         });
-        let want = egui::vec2(WIDTH, (height.inner + 2.0 * MARGIN).ceil());
-        let have = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
-        if !have.is_some_and(|h| (h.y - want.y).abs() <= 2.0 && (h.x - want.x).abs() <= 2.0) {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(want));
-        }
         if browse {
             let (tx, rx) = channel();
             let (title, ctx) = (self.title.clone(), ctx.clone());
@@ -540,8 +624,14 @@ mod tests {
 
     fn win(items: Vec<PathBuf>) -> (BackupWin, Receiver<Option<Choice>>) {
         let (tx, rx) = channel();
-        let tape = |b: &str, label: &str, ticked: bool, sure: bool| TapeChoice { barcode: b.into(), label: label.into(), ticked, sure };
-        let setup = Setup { items, tapes: vec![tape("LTO001L5", "LTO001L5 (free 1.4 TB)", true, true), tape("LTO002L5", "LTO002L5", false, false)], tapes_note: None };
+        let tape = |b: &str, label: &str, ticked: bool, sure: bool, overwritable: bool| TapeChoice { barcode: b.into(), label: label.into(), ticked, sure, overwritable };
+        let tapes = vec![
+            tape("LTO001L5", "LTO001L5 (free 1.4 TB)", true, true, false),
+            tape("LTO002L5", "LTO002L5", false, false, false),
+            tape("LTO003L5", "LTO003L5  ·  overwritable", false, false, true),
+            tape("LTO004L5", "LTO004L5  ·  overwritable: its retention ran out", false, false, true),
+        ];
+        let setup = Setup { items, tapes, tapes_note: None };
         (BackupWin::new("Back up or archive".into(), setup, tx), rx)
     }
 
@@ -588,9 +678,10 @@ mod tests {
         let (open, out) = frame(&mut w, &ctx, vec![]);
         assert!(open);
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(cmds.contains(&ViewportCommand::Resizable(false)));
-        let size = cmds.iter().find_map(|c| if let ViewportCommand::InnerSize(s) = c { Some(*s) } else { None }).expect("sized to the content");
-        assert!(size.y > 300.0 && size.y < 900.0, "{size:?}");
+        assert!(cmds.contains(&ViewportCommand::Resizable(true)));
+        assert!(cmds.contains(&ViewportCommand::MinInnerSize(egui::vec2(MIN_WIDTH, MIN_HEIGHT))));
+        let size = cmds.iter().find_map(|c| if let ViewportCommand::InnerSize(s) = c { Some(*s) } else { None }).expect("sized once");
+        assert_eq!(size, egui::vec2(WIDTH, HEIGHT), "no screen size known: the default");
         let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
         // nothing ticked: refused, still open
         for it in &mut w.items {
@@ -609,6 +700,24 @@ mod tests {
         assert!(c.archive && c.verify, "deleting once checked checks: {c:?}");
         assert_eq!((c.name.as_str(), c.dated), ("Archive", true), "the name followed Archive");
         assert_eq!(c.retention_days, 0);
+    }
+
+    /// *Tick the overwritable* ticks just the tapes that may be erased,
+    /// and Start takes them; the window holds both columns.
+    #[test]
+    fn the_overwritable_tapes_tick_at_once() {
+        let ctx = egui::Context::default();
+        sal_ui::layout::apply(&ctx);
+        let (mut w, rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        let (_, out) = frame(&mut w, &ctx, vec![]);
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        let size = cmds.iter().find_map(|c| if let ViewportCommand::InnerSize(s) = c { Some(*s) } else { None }).expect("sized");
+        assert_eq!(size.x, WIDTH);
+        tick_overwritable(&mut w.tapes);
+        let enter = vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let (open, _) = frame(&mut w, &ctx, enter);
+        assert!(!open);
+        assert_eq!(rx.recv().unwrap().expect("started").tapes, ["LTO003L5", "LTO004L5"]);
     }
 
     /// The retention typed: days, empty is none, nonsense refused (and
@@ -647,20 +756,42 @@ mod tests {
         assert_eq!(target("T", &[PathBuf::from("C:\\x\\a"), PathBuf::from("D:\\y\\b")]), "T");
     }
 
-    /// On a small screen the sections scroll and the window fits, with
-    /// its buttons.
+    /// On a small screen the window starts as tall as it leaves room for
+    /// (never under its smallest), sized once: then it is the person's.
     #[test]
     fn it_fits_a_small_screen() {
         let ctx = egui::Context::default();
         sal_ui::layout::apply(&ctx);
-        let many: Vec<PathBuf> = (0..40).map(|i| PathBuf::from(format!("C:\\data\\f{i}.txt"))).collect();
-        let (mut w, _rx) = win(many);
-        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH, 600.0))), ..Default::default() };
-        input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { monitor_size: Some(egui::vec2(1366.0, 768.0)), ..Default::default() });
-        let out = ctx.run(input, |ctx| assert!(w.show(ctx)));
-        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
-        let size = cmds.iter().find_map(|c| if let ViewportCommand::InnerSize(s) = c { Some(*s) } else { None }).expect("sized");
-        assert!(size.y <= 768.0 - 80.0, "{size:?}");
+        let (mut w, _rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        let sized = |w: &mut BackupWin| {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH, 608.0))), ..Default::default() };
+            input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { monitor_size: Some(egui::vec2(1366.0, 768.0)), ..Default::default() });
+            let out = ctx.run(input, |ctx| assert!(w.show(ctx)));
+            out.viewport_output[&egui::ViewportId::ROOT].commands.iter().find_map(|c| if let ViewportCommand::InnerSize(s) = c { Some(*s) } else { None })
+        };
+        assert_eq!(sized(&mut w), Some(egui::vec2(WIDTH, 608.0)));
+        assert_eq!(sized(&mut w), None, "resized only by the person after that");
+    }
+
+    /// The lists of files and tapes take the height the window has left,
+    /// both the same: taller with a taller window.
+    #[test]
+    fn the_lists_take_the_room_left() {
+        let ctx = egui::Context::default();
+        sal_ui::layout::apply(&ctx);
+        let (mut w, _rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        let at = |w: &mut BackupWin, height: f32| {
+            for _ in 0..8 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH, height))), ..Default::default() };
+                let _ = ctx.run(input, |ctx| assert!(w.show(ctx)));
+            }
+            w.list_height
+        };
+        let short = at(&mut w, MIN_HEIGHT);
+        let tall = at(&mut w, MIN_HEIGHT + 300.0);
+        assert!(short >= MIN_LIST_HEIGHT, "{short}");
+        assert!((tall - short - 300.0).abs() <= 2.0, "{short} → {tall}");
+        assert_eq!(at(&mut w, MIN_HEIGHT), short, "and back");
     }
 
     /// Closing it is Cancel; one the program never showed answers
