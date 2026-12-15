@@ -1,0 +1,7 @@
+# How RustySalamander lists this plugin when the repository is added in
+# Settings → Plugins → Add repository… (see RustySalamander's docs/PLUGINS.md)
+id = "ltocatalog"
+tag = "ltocatalog-v"
+changelog = "CHANGELOG.md"
+name = { en = "LTO tape catalog", cs = "Katalog pásek LTO" }
+description = { en = "LTFS tapes in an LTO tape library, browsed from an offline catalog; the library loads a tape when files are copied from or to it.", cs = "Pásky LTFS v páskové knihovně LTO, procházené z offline katalogu; knihovna pásku zavede, když se z ní nebo na ni kopírují soubory." }
