@@ -273,6 +273,13 @@ impl TapeDrive {
         Ok(b.len() > 3 && b[3] & 0x80 != 0)
     }
 
+    /// Whether the loaded tape is WORM (write once): its MEDIUM TYPE
+    /// attribute says 80h (SPC-4: 00h data, 01h cleaning, 80h WORM). A tape
+    /// whose memory doesn't say is taken as not WORM.
+    pub fn worm(&mut self) -> Result<bool> {
+        Ok(self.read_attribute(0, attr::MEDIUM_TYPE)?.is_some_and(|v| v.first() == Some(&0x80)))
+    }
+
     /// Variable-length records (block length 0 in the block descriptor).
     pub fn set_variable_blocks(&mut self) -> Result<()> {
         // header (8) + one short block descriptor (8): density 0 (keep), block length 0

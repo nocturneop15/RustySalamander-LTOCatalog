@@ -459,6 +459,8 @@ impl<'d> Volume<'d> {
             read_only = Some("part of the tape can't be read (one of the two copies of its index or label): copy its files onto another tape".to_string());
         } else if drive.write_protected()? {
             read_only = Some("the tape is write-protected".to_string());
+        } else if drive.worm().unwrap_or(false) {
+            read_only = Some(WORM.to_string());
         } else if matches!(index.volume_lock_state.as_deref(), Some("locked" | "permlocked")) {
             read_only = Some("the volume is locked".to_string());
         } else if index.has_data_in(label.index_partition) {
@@ -726,6 +728,11 @@ impl<'d> Volume<'d> {
     }
 }
 
+/// Why a WORM tape is only read: each index written goes over the one
+/// before it in the index partition, which a write-once tape refuses (it
+/// would fail part way through, after the files were written).
+const WORM: &str = "the tape is WORM (write once): this program writes each new index over the last one in the index partition, which a WORM tape refuses";
+
 /// Write the volume coherency information attribute (0x080C) of a partition,
 /// as LTFS does: the volume change reference, the index generation, the
 /// index's block and the volume UUID.
@@ -759,6 +766,9 @@ pub struct Formatted {
 pub fn format(drive: &mut TapeDrive, barcode: &str, volume_name: &str, creator: &str) -> Result<Formatted> {
     if drive.write_protected()? {
         return Err(Error::ReadOnly("the tape is write-protected".into()));
+    }
+    if drive.worm().unwrap_or(false) {
+        return Err(Error::ReadOnly(WORM.into()));
     }
     drive.format_two_partitions(1)?;
     drive.set_variable_blocks()?;

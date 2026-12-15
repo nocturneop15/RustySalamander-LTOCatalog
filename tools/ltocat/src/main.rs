@@ -104,7 +104,10 @@ options:
                      the rest next to it
   --sim-libraries <n>  simulated libraries (1)
   --sim-drives <n>   simulated standalone drives (0)
-  --yes              don't ask before moving or writing tapes
+  --yes              don't ask before loading or unloading tapes, writing files onto a tape
+                     (put), removing them from a tape's index (rm), or deleting an archive's
+                     files from disk; erasing or formatting a tape, and taking a cartridge for
+                     a tape by a guess, always ask for its barcode to be typed
 
 simulation only:
   sim-move <barcode> drive<N>|mail<N>|shelf   move a tape by hand (a new one if it's nowhere)
@@ -491,6 +494,10 @@ impl Ui for Console {
         let yes = ask(&format!("Type {} to clear them, anything else to keep them:", t.barcode)).eq_ignore_ascii_case(&t.barcode);
         lto_scsi::log!("asked whether to clear the listing of {}: {}", t.barcode, if yes { "clear" } else { "keep" });
         yes
+    }
+    fn confirm_identity(&self, barcode: &str, drive: &str, serial: &str) -> bool {
+        println!("The cartridge in drive {drive} holds no barcode in its memory; its LTFS label's serial {serial} only begins the barcode {barcode}.");
+        ask(&format!("Type {barcode} if it is that tape (the barcode is then written into its memory), anything else to leave it:")).eq_ignore_ascii_case(barcode)
     }
     fn confirm_format_unidentified(&self, barcode: &str, drive: &str, why: &str) -> bool {
         println!("The cartridge in drive {drive} can't be shown to be tape {barcode}: {why}.");

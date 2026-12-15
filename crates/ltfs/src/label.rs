@@ -126,10 +126,15 @@ pub fn new_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// Fill `b` from the operating system's random generator (Windows'
+/// BCryptGenRandom, /dev/urandom elsewhere); only when that fails, from
+/// std's hash seeds mixed with the time.
 fn fill_random(b: &mut [u8]) {
+    if os_random(b) {
+        return;
+    }
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    // RandomState is seeded from the system's random source; mix in time and counter
     for (i, chunk) in b.chunks_mut(8).enumerate() {
         let mut h = RandomState::new().build_hasher();
         h.write_usize(i);
@@ -137,6 +142,19 @@ fn fill_random(b: &mut [u8]) {
         let v = h.finish().to_le_bytes();
         chunk.copy_from_slice(&v[..chunk.len()]);
     }
+}
+
+#[cfg(windows)]
+fn os_random(b: &mut [u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    // NTSTATUS 0: success
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+
+#[cfg(not(windows))]
+fn os_random(b: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b)).is_ok()
 }
 
 #[cfg(test)]
@@ -162,5 +180,22 @@ mod tests {
         assert_eq!(&v[4..10], b"ABC123");
         assert_ne!(new_uuid(), new_uuid());
         assert_eq!(new_uuid().len(), 36);
+    }
+
+    /// Version 4, RFC 4122 variant, from the system's generator, never twice.
+    #[test]
+    fn uuids_are_random_version_4() {
+        let mut b = [0u8; 32];
+        assert!(os_random(&mut b), "the system's random generator answers");
+        assert_ne!(b, [0u8; 32]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let u = new_uuid();
+            let parts: Vec<&str> = u.split('-').collect();
+            assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12], "{u}");
+            assert!(parts[2].starts_with('4'), "version 4: {u}");
+            assert!(matches!(&parts[3][..1], "8" | "9" | "a" | "b"), "variant: {u}");
+            assert!(seen.insert(u));
+        }
     }
 }

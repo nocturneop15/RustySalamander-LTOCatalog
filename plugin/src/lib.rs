@@ -797,6 +797,11 @@ impl Ui for JobUi<'_> {
         log!("asked whether to format the cartridge in {drive} as {barcode}: {}", if yes { "format" } else { "leave it" });
         yes
     }
+    fn confirm_identity(&self, barcode: &str, drive: &str, serial: &str) -> bool {
+        let yes = self.plugin.ask_identity(barcode, drive, serial);
+        log!("asked whether the cartridge in {drive} (serial {serial}) is {barcode}: {}", if yes { "it is" } else { "leave it" });
+        yes
+    }
     fn missing_tape(&self, barcode: &str, tape: Option<&Tape>, skip: bool, places: &Places) -> Answer {
         let a = self.plugin.ask_tape(barcode, tape, skip, places);
         if a == Answer::Cancel {
@@ -1305,6 +1310,17 @@ impl LtoCatalog {
             });
         }
         Ok(Reply::Message(lines.join("\n")))
+    }
+
+    /// The cartridge in standalone drive `drive` is taken for `barcode` only
+    /// because its label's serial begins it: whether it is that tape.
+    fn ask_identity(&self, barcode: &str, drive: &str, serial: &str) -> bool {
+        let text = trf(
+            "The cartridge in drive {drive} has no barcode in its memory, and its LTFS label's serial {serial} only begins the barcode {barcode}. Is it tape {barcode}? If so, the barcode is written into its memory, and this isn't asked again.",
+            &[("drive", &drive), ("barcode", &barcode), ("serial", &serial)],
+        );
+        let look = self.look.lock().unwrap().clone();
+        ask::ask(&self.asks, look, tr("Which tape is it?"), text, String::new(), vec![tr("It is that tape"), tr("Leave it")], 1, 1) == Some(0)
     }
 
     /// The tapes in the libraries and drives, each to tick (those selected

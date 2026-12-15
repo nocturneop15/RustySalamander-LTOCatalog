@@ -183,6 +183,8 @@ pub trait Ui {
     /// The new tape put in for a backup isn't an LTFS volume (blank, or
     /// another format): Retry formats it and uses it, Skip asks for another
     /// tape, Cancel stops the backup. The default stops.
+    ///
+    /// **Destructive:** Retry erases the tape.
     fn confirm_format(&self, barcode: &str) -> Answer {
         let _ = barcode;
         Answer::Cancel
@@ -191,6 +193,8 @@ pub trait Ui {
     /// overwritten (its settings let it be, and its retention has run out):
     /// Retry erases it and uses it, Skip passes it over, Cancel stops the
     /// backup. The default passes it over: nothing is erased unasked.
+    ///
+    /// **Destructive:** Retry erases the tape and the files on it.
     fn confirm_overwrite(&self, tape: &Tape) -> Answer {
         let _ = tape;
         Answer::Skip
@@ -206,6 +210,8 @@ pub trait Ui {
     /// `drive` can't be shown to be that tape (`why`: it is blank, or what it
     /// says doesn't settle it): true formats the tape in that drive. The
     /// default doesn't.
+    ///
+    /// **Destructive:** true erases a cartridge that may be another tape.
     fn confirm_format_unidentified(&self, barcode: &str, drive: &str, why: &str) -> bool {
         let _ = (barcode, drive, why);
         false
@@ -216,6 +222,9 @@ pub trait Ui {
     /// True clears the catalog's listing and settings of the tape (and of
     /// that other barcode), as if it were imported for the first time; the
     /// volume on it, if any, is then read in. The default keeps them.
+    ///
+    /// **Destructive** (to the catalog): true forgets what the catalog
+    /// listed on the tape; the tape itself is unchanged.
     fn confirm_start_over(&self, tape: &Tape, found: &OnTape) -> bool {
         let _ = (tape, found);
         false
@@ -223,8 +232,23 @@ pub trait Ui {
     /// An archive's files are on the tapes: `files` (`bytes`) to delete
     /// from disk (read back the same, when they were checked; `not_same`
     /// weren't). True deletes them. The default keeps them.
+    ///
+    /// **Destructive:** true deletes the files from disk for good.
     fn confirm_delete(&self, files: u64, bytes: u64, not_same: u64) -> bool {
         let _ = (files, bytes, not_same);
+        false
+    }
+    /// The cartridge in the standalone drive `drive` is taken for `barcode`
+    /// only by a guess: its memory holds no barcode, and its LTFS label's
+    /// serial `serial` begins `barcode` (the catalog's only tape not yet
+    /// imported that does). True uses it as that tape and writes the
+    /// barcode into its memory, so it isn't asked again; the default
+    /// doesn't use it.
+    ///
+    /// **Destructive** if wrong: what the job writes goes onto another
+    /// cartridge, listed under `barcode`.
+    fn confirm_identity(&self, barcode: &str, drive: &str, serial: &str) -> bool {
+        let _ = (barcode, drive, serial);
         false
     }
     /// A backup's tape failed with `error` (it couldn't be read or written)
@@ -528,6 +552,34 @@ fn cartridge_says(drive: &mut TapeDrive) -> Option<Said> {
     }
 }
 
+/// How the cartridge in a standalone drive was told ([`Archive::identify`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Told {
+    /// The barcode in its memory.
+    Memory,
+    /// Its LTFS volume, which the catalog has under the barcode.
+    Volume,
+    /// The catalog's one tape not imported yet whose barcode begins with
+    /// its label's serial (this one): a guess.
+    Guessed(String),
+    /// Its label's serial, a tape the catalog doesn't know.
+    Serial,
+    /// Blank, taken for the tape to format.
+    Blank,
+}
+
+impl Told {
+    fn text(&self) -> String {
+        match self {
+            Told::Memory => "from the barcode in its memory".into(),
+            Told::Volume => "from its LTFS volume, known to the catalog".into(),
+            Told::Guessed(s) => format!("GUESSED: its memory holds no barcode, its LTFS label's serial {s} begins that barcode of a tape not imported yet"),
+            Told::Serial => "from its LTFS label's serial (a tape the catalog doesn't know)".into(),
+            Told::Blank => "blank, taken for the tape to format".into(),
+        }
+    }
+}
+
 impl Archive {
     pub fn new(devices: Box<dyn Devices>, catalog: Catalog, creator: &str) -> Archive {
         Archive {
@@ -638,22 +690,25 @@ impl Archive {
     /// Format, which takes it as `blank_as`.
     fn identify(&self, drive: &mut TapeDrive, blank_as: Option<&str>) -> Option<String> {
         let found = self.identify_inner(drive, blank_as);
-        log!("identify the cartridge in a drive: {}", found.as_deref().unwrap_or("unknown"));
-        found
+        match &found {
+            Some((b, how)) => log!("identify the cartridge in a drive: {b}, {}", how.text()),
+            None => log!("identify the cartridge in a drive: unknown"),
+        }
+        found.map(|(b, _)| b)
     }
 
-    fn identify_inner(&self, drive: &mut TapeDrive, blank_as: Option<&str>) -> Option<String> {
+    fn identify_inner(&self, drive: &mut TapeDrive, blank_as: Option<&str>) -> Option<(String, Told)> {
         if let Ok(Some(v)) = drive.read_attribute(0, attr::BARCODE) {
             let b = lto_scsi::ascii(&v);
             if !b.is_empty() {
-                return Some(b.to_uppercase());
+                return Some((b.to_uppercase(), Told::Memory));
             }
         }
         match ltfs::volume::identify(drive) {
             Ok(Some((volser, label))) => {
                 let cat = self.catalog.lock().unwrap();
                 if let Ok(Some(t)) = cat.tape_by_uuid(&label.volume_uuid) {
-                    return Some(t.barcode);
+                    return Some((t.barcode, Told::Volume));
                 }
                 let volser = volser.to_uppercase();
                 if volser.is_empty() {
@@ -663,13 +718,13 @@ impl Archive {
                 // a full barcode beginning with the serial, of a tape not imported yet
                 let fresh: Vec<&Tape> = tapes.iter().filter(|t| t.uuid.is_empty() && t.barcode.len() > volser.len() && t.barcode.to_uppercase().starts_with(&volser)).collect();
                 match fresh[..] {
-                    [one] => Some(one.barcode.clone()),
+                    [one] => Some((one.barcode.clone(), Told::Guessed(volser))),
                     // a tape of that name holds another volume: can't tell
-                    [] if !tapes.iter().any(|t| t.barcode.eq_ignore_ascii_case(&volser) && !t.uuid.is_empty()) => Some(volser),
+                    [] if !tapes.iter().any(|t| t.barcode.eq_ignore_ascii_case(&volser) && !t.uuid.is_empty()) => Some((volser, Told::Serial)),
                     _ => None,
                 }
             }
-            Ok(None) => blank_as.map(str::to_owned),
+            Ok(None) => blank_as.map(|b| (b.to_owned(), Told::Blank)),
             Err(_) => None,
         }
     }
@@ -687,9 +742,48 @@ impl Archive {
         log!("acquire {barcode}: skip {skip}, blank {blank}");
         loop {
             ui.step(Step::Loading(barcode));
+            // two cartridges carry the barcode: which one a robot (or the
+            // catalog) would take can't be told, so neither is used. Read
+            // again first: what was last read may be old.
+            if site.duplicated(barcode).is_some() {
+                let _ = site.refresh(false, &identify);
+                if let Some(places) = site.duplicated(barcode) {
+                    log!("acquire {barcode}: REFUSED: more than one cartridge carries it: {}", places.join(", "));
+                    return Err(Error::Refused(format!(
+                        "tape {barcode} wasn't used: more than one cartridge carries that barcode ({}). Take out all of them but one, or label them apart",
+                        places.join(", ")
+                    )));
+                }
+            }
             match site.acquire(barcode, &identify, &|| ui.cancelled()) {
                 Ok(mut l) => {
                     log!("acquire {barcode}: in {}{}", l.drive_name, if l.standalone() { " (standalone)" } else { "" });
+                    // a standalone drive's cartridge taken for the tape only
+                    // because its label's serial begins the barcode: used
+                    // when the person says it is the tape (Format asks in
+                    // may_format)
+                    if l.standalone() && !blank {
+                        if let Some((_, Told::Guessed(volser))) = self.identify_inner(l.drive(), None) {
+                            let drive = l.drive_name.clone();
+                            let yes = ui.confirm_identity(barcode, &drive, &volser);
+                            log!("acquire {barcode}: the cartridge in {drive} was guessed from its serial {volser}; asked: {}", if yes { "it is" } else { "no" });
+                            if !yes {
+                                drop(l);
+                                return Err(Error::Refused(format!(
+                                    "the cartridge in drive {drive} wasn't used as tape {barcode}: its memory holds no barcode, and only its LTFS label's serial {volser} begins that barcode"
+                                )));
+                            }
+                            // the barcode into its memory: the cartridge says
+                            // it from now on, and isn't asked about again
+                            let mut tag = [b' '; 32];
+                            for (i, b) in barcode.bytes().take(32).enumerate() {
+                                tag[i] = b;
+                            }
+                            if let Err(e) = l.drive().write_attribute(0, attr::BARCODE, lto_scsi::tape::FORMAT_ASCII, &tag) {
+                                log!("acquire {barcode}: the barcode couldn't be written into the cartridge's memory: {e}");
+                            }
+                        }
+                    }
                     // a library's drive: the cartridge in it must agree that it is
                     // the tape, before anything is read or written (a format of
                     // the wrong tape destroys it)
@@ -785,7 +879,8 @@ impl Archive {
     fn record(&self, v: &mut Volume) -> Result<()> {
         let dp = ltfs::volume::part_number(v.label.data_partition) as u8;
         let (remaining, capacity) = v.drive().capacity(dp).unwrap_or((None, None));
-        let wp = v.read_only.is_some() && v.drive().write_protected().unwrap_or(false);
+        // a WORM tape is listed as write-protected: no backup picks it
+        let wp = v.read_only.is_some() && (v.drive().write_protected().unwrap_or(false) || v.drive().worm().unwrap_or(false));
         let (files, bytes) = v.index.totals();
         log!(
             "catalog {}: recorded volume {}, generation {}, {files} files, {}; free: {} of {}",
@@ -856,7 +951,7 @@ impl Archive {
         let mut lease = self.acquire(&site, barcode, ui, false, false)?.expect("no skip");
         let drive = lease.drive();
         if ltfs::probe(drive)?.is_none() {
-            let wp = drive.write_protected().unwrap_or(false);
+            let wp = drive.write_protected().unwrap_or(false) || drive.worm().unwrap_or(false);
             // the catalog has a volume for this barcode: its listing is
             // thrown away only when the person says so
             if let Err(e) = self.volume_gone(barcode, Some(wp), ui) {

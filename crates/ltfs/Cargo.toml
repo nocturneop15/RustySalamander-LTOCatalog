@@ -13,3 +13,7 @@ lto-scsi.workspace = true
 
 [dev-dependencies]
 lto-sim.workspace = true
+
+[target."cfg(windows)".dependencies]
+# BCryptGenRandom: the system's random generator, for volume UUIDs
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

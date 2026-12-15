@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A cartridge known only by a guess is used once the person says so:** in a standalone drive, a tape whose memory holds no barcode, taken for the catalog's one tape not yet imported whose barcode its LTFS label's serial begins, was used as that tape unasked. A job now asks first (*Which tape is it?*; `ltocat` has the barcode typed); yes writes the barcode into the cartridge's memory, so it is asked once. The log says how each cartridge was told (from its memory, its volume, or GUESSED).
+- **WORM tapes are refused before anything is written:** a write-once tape (its memory's medium type) isn't formatted, its volume is mounted read-only, and the catalog lists it as write-protected, so no backup picks it. Before, it was found out from a failed write part way through a job.
+- **A barcode on two cartridges isn't used:** two slots of one library, two libraries, or a library and a standalone drive. The job refuses it, naming every place, and the plugin's *Status* and `ltocat devices` note it. Before, only two libraries were noted, and the first cartridge found was used.
+- **Volume UUIDs come from the system's random generator** (BCryptGenRandom) instead of std's hash seeds.
+- `ltocat --help` says what `--yes` skips: loading, writing files, removing them from an index, deleting an archive's files from disk; erasing or formatting always asks for the barcode.
+- The questions that can lose data are marked in the job interface, and a test fails if any of their safe defaults changes.
+
 ## 0.5.6-beta (2026-12-14)
 
 - **Large files are read faster for the tape:** the read ahead read each file one 512 KB request at a time, each waiting for the answer to the one before, which held a network share to ~75 MiB/s however fast it was. A file larger than 4 MB is now read by 4 threads at once, 4 MB each, at most 32 MB ahead, and goes to the tape in order as before.

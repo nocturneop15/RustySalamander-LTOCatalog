@@ -350,12 +350,38 @@ fn tapes_without_a_barcode_are_known_by_their_volume() {
     a.inventory(false).unwrap();
     assert_eq!(a.site().unwrap().standalone[0].holds(), Holds::Tape("OTH001".into()), "the VOL1 serial");
 
-    // ... unless the catalog knows a tape not yet imported whose barcode starts so
-    a.catalog.lock().unwrap().set_locations(&[("OTH001L5".into(), "shelf".into())]).unwrap();
+    // ... unless the catalog knows tapes not yet imported whose barcodes
+    // start so: two of them can't be told apart
+    a.catalog.lock().unwrap().set_locations(&[("OTH001L5".into(), "shelf".into()), ("OTH001L6".into(), "shelf".into())]).unwrap();
+    a.reopen_if_idle();
+    a.inventory(false).unwrap();
+    assert_eq!(a.site().unwrap().standalone[0].holds(), Holds::Unknown, "two tapes start with its serial");
+    // one is a guess: the drive holds it, but a job uses it only once the
+    // person says it is that tape
+    a.catalog.lock().unwrap().forget("OTH001L6").unwrap();
     a.reopen_if_idle();
     a.inventory(false).unwrap();
     assert_eq!(a.site().unwrap().standalone[0].holds(), Holds::Tape("OTH001L5".into()));
-    assert!(a.import("OTH001L5", &NoUi).unwrap().is_some());
+    let e = a.import("OTH001L5", &NoUi).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)) && e.to_string().contains("OTH001"), "{e}");
+    struct ItIs(Mutex<Vec<(String, String)>>);
+    impl Ui for ItIs {
+        fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
+            Answer::Cancel
+        }
+        fn confirm_identity(&self, barcode: &str, _: &str, serial: &str) -> bool {
+            self.0.lock().unwrap().push((barcode.into(), serial.into()));
+            true
+        }
+    }
+    let ui = ItIs(Mutex::new(Vec::new()));
+    assert!(a.import("OTH001L5", &ui).unwrap().is_some());
+    assert_eq!(*ui.0.lock().unwrap(), vec![("OTH001L5".to_string(), "OTH001".to_string())]);
+    // said once: the barcode is in its memory now
+    let memory = drive.cart("OTH001L5").unwrap().attrs.get(&(0, lto_scsi::tape::attr::BARCODE)).map(|(_, v)| String::from_utf8_lossy(v).trim().to_owned());
+    assert_eq!(memory.as_deref(), Some("OTH001L5"));
+    a.reopen_if_idle();
+    a.mkdir("OTH001L5", "d", &NoUi).unwrap();
 
     // a blank tape without a barcode can't be told: only Format takes it
     swap(&drive, lto_sim::Cart::new("", lto_sim::Config::default().capacity));
@@ -417,11 +443,13 @@ fn two_libraries_and_a_standalone_drive() {
     a.mkdir("LT2001L5", "x", &ui).unwrap();
     assert!(loc("LT2001L5").starts_with(&format!("{lib1}: ")), "{}", loc("LT2001L5"));
 
-    // the same barcode in both libraries: noted, the first one's used
+    // the same barcode in both libraries: noted, and neither is used
     sim.parts[1].insert(lto_sim::Cart::new("LTO002L5", lto_sim::Config::default().capacity)).unwrap();
     a.reopen_if_idle();
     let notes = a.inventory(false).unwrap().all_notes();
-    assert!(notes.iter().any(|n| n.contains("LTO002L5") && n.contains("both")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("LTO002L5") && n.contains(&lib1) && n.contains(&lib2)), "{notes:?}");
+    let e = a.mkdir("LTO002L5", "x", &NoUi).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)) && e.to_string().contains("more than one cartridge"), "{e}");
     fs::remove_dir_all(&t).unwrap();
     drop(a);
     let _ = fs::remove_dir_all(&dir);
@@ -2327,4 +2355,81 @@ fn a_rescan_finding_nothing_says_so() {
     assert!(r.cancelled, "{r:?}");
     assert_eq!(*ui.0.lock().unwrap(), ["None", "Some(NothingAfterRescan)"]);
     let _ = (sim, fs::remove_dir_all(&src));
+}
+
+/// A WORM tape (its memory's MEDIUM TYPE says 80h) is never written:
+/// Format refuses it, and a volume on it is only read, refused before a
+/// record is written; the catalog lists it as write-protected.
+#[test]
+fn worm_tapes_are_refused_before_writing() {
+    let (sim, a) = archive();
+    let worm = |b: &str| sim.with_cart(b, |c| c.attrs.insert((0, lto_scsi::tape::attr::MEDIUM_TYPE), (0, vec![0x80]))).unwrap();
+    // formatted while it was still taken as rewritable, then found WORM
+    a.format("LTO001L5", "", &NewTape).unwrap();
+    worm("LTO001L5");
+    worm("LTO002L5");
+    a.reopen_if_idle();
+    let writes = sim.count(0x0A);
+    let e = a.format("LTO002L5", "", &NewTape).unwrap_err();
+    assert!(e.to_string().contains("WORM"), "{e}");
+    let e = a.mkdir("LTO001L5", "d", &NoUi).unwrap_err();
+    assert!(e.to_string().contains("WORM"), "{e}");
+    assert_eq!(sim.count(0x0A), writes, "nothing was written");
+    a.import("LTO001L5", &NoUi).unwrap();
+    assert!(a.catalog.lock().unwrap().tape("LTO001L5").unwrap().unwrap().write_protected);
+}
+
+/// Two cartridges with one barcode in a library's slots: noted, and
+/// neither is loaded; once one is taken out, the other is used.
+#[test]
+fn a_barcode_on_two_cartridges_is_not_used() {
+    let (sim, a) = archive();
+    a.format("LTO001L5", "", &NewTape).unwrap();
+    a.site().unwrap().unload_all().unwrap();
+    sim.put_slot(lto_sim::Cart::new("LTO001L5", lto_sim::Config::default().capacity)).unwrap();
+    a.reopen_if_idle();
+    let site = a.inventory(false).unwrap();
+    assert_eq!(site.duplicated("lto001l5").map(|p| p.len()), Some(2));
+    assert!(site.all_notes().iter().any(|n| n.contains("LTO001L5")), "{:?}", site.all_notes());
+    drop(site);
+    let loads = sim.count(0xA5);
+    let e = a.mkdir("LTO001L5", "d", &NoUi).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)) && e.to_string().contains("more than one cartridge"), "{e}");
+    assert_eq!(sim.count(0xA5), loads, "nothing was moved");
+    // the blank one taken out
+    let blank = sim.take_anywhere("LTO001L5").unwrap();
+    let kept = if blank.parts.iter().all(|p| p.is_empty()) { None } else { Some(blank) };
+    if let Some(c) = kept {
+        // took the formatted one: swap
+        sim.take_anywhere("LTO001L5").unwrap();
+        sim.put_slot(c).unwrap();
+    }
+    a.reopen_if_idle();
+    a.mkdir("LTO001L5", "d", &NoUi).unwrap();
+}
+
+/// What a Ui answers unless it says otherwise: nothing is erased, deleted,
+/// forgotten or guessed unasked. A change of a default fails here.
+#[test]
+fn ui_defaults_fail_closed() {
+    struct Bare;
+    impl Ui for Bare {
+        fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
+            Answer::Cancel
+        }
+    }
+    let t = Tape { barcode: "LTO001L5".into(), files: 3, ..Tape::default() };
+    let found = OnTape::Volume { uuid: "u".into(), belongs_to: None };
+    for ui in [&Bare as &dyn Ui, &NoUi] {
+        assert!(!ui.cancelled());
+        assert_eq!(ui.missing_tape("LTO001L5", Some(&t), true, &Places::default()), Answer::Cancel);
+        assert_eq!(ui.new_tape(1, &Places::default(), None), Answer::Cancel);
+        assert_eq!(ui.confirm_format("LTO001L5"), Answer::Cancel);
+        assert_eq!(ui.confirm_overwrite(&t), Answer::Skip);
+        assert!(!ui.confirm_format_unidentified("LTO001L5", "Tape0", "blank"));
+        assert!(!ui.confirm_start_over(&t, &found));
+        assert!(!ui.confirm_delete(1, 1, 0));
+        assert!(!ui.confirm_identity("LTO001L5", "Tape0", "LTO001"));
+        assert_eq!(ui.tape_failed("LTO001L5", "error", 1), Answer::Cancel);
+    }
 }

@@ -241,24 +241,49 @@ impl Site {
             let why = if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) };
             return Err(Error::Protocol(format!("no tape drive was found{why}")));
         }
-        let site = Site { libraries, standalone, notes };
-        site.note_duplicates();
-        Ok(site)
+        Ok(Site { libraries, standalone, notes })
     }
 
-    /// The same barcode in two libraries: only the first one's tape is used.
-    fn note_duplicates(&self) -> Vec<String> {
-        let mut seen: Vec<(String, &str)> = Vec::new();
-        let mut dup = Vec::new();
+    /// Barcodes on more than one cartridge, as last read: each with every
+    /// place it is in (two slots or drives of one library, two libraries,
+    /// a library and a standalone drive). Such a tape isn't used: which
+    /// cartridge a robot would take can't be told.
+    pub fn duplicates(&self) -> Vec<(String, Vec<String>)> {
+        let named = self.libraries.len() > 1 || !self.standalone.is_empty();
+        let mut all: Vec<(String, Vec<String>)> = Vec::new();
+        let mut add = |b: String, place: String| match all.iter_mut().find(|(s, _)| s.eq_ignore_ascii_case(&b)) {
+            Some((_, places)) => places.push(place),
+            None => all.push((b, vec![place])),
+        };
         for lib in &self.libraries {
-            for b in lib.inventory().all().filter(|e| e.full).filter_map(|e| e.barcode.clone()) {
-                match seen.iter().find(|(s, _)| s.eq_ignore_ascii_case(&b)) {
-                    Some((_, other)) if *other != lib.name => dup.push(format!("tape {b} is in both {other} and {}; only the one in {other} is used", lib.name)),
-                    _ => seen.push((b, &lib.name)),
+            let inv = lib.inventory();
+            for e in inv.all().filter(|e| e.full && e.kind != crate::changer::Kind::Transport) {
+                if let Some(b) = e.barcode.clone() {
+                    let place = inv.place(e.address);
+                    add(b, if named { format!("{}: {place}", lib.name) } else { place });
                 }
             }
         }
-        dup
+        for sd in &self.standalone {
+            if let Holds::Tape(b) = sd.holds() {
+                add(b, format!("drive {}", sd.name));
+            }
+        }
+        all.retain(|(_, places)| places.len() > 1);
+        all
+    }
+
+    /// Where `barcode` is, when more than one cartridge carries it
+    /// ([`Self::duplicates`]).
+    pub fn duplicated(&self, barcode: &str) -> Option<Vec<String>> {
+        self.duplicates().into_iter().find(|(b, _)| b.eq_ignore_ascii_case(barcode)).map(|(_, places)| places)
+    }
+
+    fn note_duplicates(&self) -> Vec<String> {
+        self.duplicates()
+            .into_iter()
+            .map(|(b, places)| format!("tape {b} is in more than one place ({}): it isn't used until only one cartridge carries that barcode", places.join(", ")))
+            .collect()
     }
 
     /// Notes about the devices and their tapes now (duplicates included).

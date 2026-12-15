@@ -394,16 +394,37 @@ fn delete_checked(v: &FileDone) -> std::result::Result<(), Kept> {
     Ok(())
 }
 
+/// Delete `v`'s file, only while it is the file read back. Unlike Windows,
+/// std can't delete through an open file: the file is checked on its open
+/// descriptor (identity, size, time), then the path, looked at last and
+/// without following a link, must still name that very file (device and
+/// inode), and it is removed by path. Only the instant between that look
+/// and the removal is open: a file put in its place then is deleted (the
+/// tape's copy is unaffected).
 #[cfg(not(windows))]
 fn delete_checked(v: &FileDone) -> std::result::Result<(), Kept> {
     let Some(want) = v.id else { return Err(Kept::Failed("it wasn't read back from the tape".into())) };
     let f = fs::File::open(&v.path).map_err(|_| Kept::Changed)?;
-    let now = fs::symlink_metadata(&v.path).map_err(|_| Kept::Changed)?;
     let m = f.metadata().map_err(|e| Kept::Failed(e.to_string()))?;
-    if now.file_type().is_symlink() || !m.is_file() || m.len() != v.length || m.modified().ok() != v.modified || file_id(&f) != Some(want) {
+    if !m.is_file() || m.len() != v.length || m.modified().ok() != v.modified || file_id(&f) != Some(want) {
+        return Err(Kept::Changed);
+    }
+    let now = fs::symlink_metadata(&v.path).map_err(|_| Kept::Changed)?;
+    if now.file_type().is_symlink() || path_id(&now) != Some(want) {
         return Err(Kept::Changed);
     }
     fs::remove_file(&v.path).map_err(|e| Kept::Failed(e.to_string()))
+}
+
+#[cfg(unix)]
+fn path_id(m: &fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn path_id(_: &fs::Metadata) -> Option<FileId> {
+    None
 }
 
 /// What deleting the files on the tapes from disk did.

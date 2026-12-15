@@ -374,6 +374,7 @@ version = "0.5.6-beta"
 dependencies = [
  "lto-scsi",
  "lto-sim",
+ "windows-sys",
 ]
 
 [[package]]
