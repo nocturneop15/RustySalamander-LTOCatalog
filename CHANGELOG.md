@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.7-beta (2026-12-15)
 
 - **A cartridge known only by a guess is used once the person says so:** in a standalone drive, a tape whose memory holds no barcode, taken for the catalog's one tape not yet imported whose barcode its LTFS label's serial begins, was used as that tape unasked. A job now asks first (*Which tape is it?*; `ltocat` has the barcode typed); yes writes the barcode into the cartridge's memory, so it is asked once. The log says how each cartridge was told (from its memory, its volume, or GUESSED).
 - **WORM tapes are refused before anything is written:** a write-once tape (its memory's medium type) isn't formatted, its volume is mounted read-only, and the catalog lists it as write-protected, so no backup picks it. Before, it was found out from a failed write part way through a job.
