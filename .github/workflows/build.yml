@@ -1,0 +1,48 @@
+# Builds, tests and packages the plugin on every push and pull request; the
+# plugin's release zip is kept as the run's artifact (Actions → the run →
+# Artifacts). The same toolchain as a local build: Rust's GNU target with a
+# MinGW-w64 gcc (here MSYS2's UCRT64 one; locally WinLibs, see README.md).
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["ltocatalog-v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: MinGW-w64 (linker and C compiler of the GNU target)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: MinGW-w64 on PATH
+        run: Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
+
+      - name: Rust, GNU host (rust-toolchain.toml then picks stable)
+        run: |
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustc -vV
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Package
+        run: .\package.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ltocatalog
+          path: target/release/dist/*.zip

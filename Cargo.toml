@@ -15,10 +15,17 @@ ltfs = { path = "crates/ltfs" }
 lto-catalog = { path = "crates/lto-catalog" }
 lto-sim = { path = "crates/lto-sim" }
 lto-archive = { path = "crates/lto-archive" }
-# RustySalamander's plugin interface, from the program's repository next to this one
-sal-plugin-api = { path = "../RustySalamander/crates/sal-plugin-api" }
-sal-window = { path = "../RustySalamander/crates/sal-window" }
-sal-ui = { path = "../RustySalamander/crates/sal-ui" }
+# RustySalamander's plugin interface and shared crates, from the program's
+# repository at a release tag (README.md: Build)
+sal-plugin-api = { git = "https://github.com/nocturneop15/RustySalamander", tag = "v0.9.23-beta" }
+sal-window = { git = "https://github.com/nocturneop15/RustySalamander", tag = "v0.9.23-beta" }
+sal-ui = { git = "https://github.com/nocturneop15/RustySalamander", tag = "v0.9.23-beta" }
+sal-core = { git = "https://github.com/nocturneop15/RustySalamander", tag = "v0.9.23-beta" }
+
+# the program's egui text drawing (epaint 0.29.1 with the coverage gamma
+# the program sets), which sal-ui needs
+[patch.crates-io]
+epaint = { git = "https://github.com/nocturneop15/RustySalamander", tag = "v0.9.23-beta" }
 
 [profile.release]
 opt-level = 3

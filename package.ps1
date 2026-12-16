@@ -22,6 +22,8 @@ Copy-Item target\release\ltocat.exe $plugin
 Copy-Item README.md, CHANGELOG.md, SIMULATOR.md $plugin
 Compress-Archive -Path "$dist\plugins" -DestinationPath "$dist\ltocatalog-$version.zip"
 # the plugin folder alone, for RustySalamander's update check (Plugin::UPDATES): <id>-<version>-api<interface>.zip
-$api = (Select-String -Path ..\RustySalamander\crates\sal-plugin-api\src\abi.rs -Pattern 'pub const VERSION: u32 = (\d+)').Matches[0].Groups[1].Value
+# (the interface it is built for, from the program's sal-plugin-api that Cargo fetched)
+$sal = cargo metadata --format-version 1 | ConvertFrom-Json | ForEach-Object { $_.packages } | Where-Object { $_.name -eq "sal-plugin-api" } | Select-Object -First 1
+$api = (Select-String -Path (Join-Path (Split-Path $sal.manifest_path) "src\abi.rs") -Pattern 'pub const VERSION: u32 = (\d+)').Matches[0].Groups[1].Value
 Compress-Archive -Path $plugin -DestinationPath "$dist\ltocatalog-$version-api$api.zip"
 Get-ChildItem -Recurse $dist | Where-Object { -not $_.PSIsContainer } | ForEach-Object { "{0,10:N0}  {1}" -f $_.Length, $_.FullName.Substring((Resolve-Path $dist).Path.Length + 1) }
