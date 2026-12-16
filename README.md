@@ -58,7 +58,7 @@ Only the project's owner can release, because it takes RustySalamander's signing
 3. **Sign it: `.\sign.ps1`** (in this folder). minisign asks for the signing key's password (the key: `%USERPROFILE%\.minisign\rustysalamander.key`; minisign: `winget install jedisct1.minisign`). It writes `<zip>.minisig` next to the zip and checks it with the public key. A release without this file can't be installed.
 4. Commit and push, then publish the release with the zip **and its `.minisig`**:
    ```powershell
-   gh release create ltocatalog-v<version> target\release\dist\ltocatalog-<version>-api<interface>.zip target\release\dist\ltocatalog-<version>-api<interface>.zip.minisig target\release\dist\ltocatalog-<version>.zip --prerelease --title "<name> <version>" --notes-file notes.md
+   gh release create ltocatalog-v<version> target\release\dist\ltocatalog-<version>-api<interface>.zip target\release\dist\ltocatalog-<version>-api<interface>.zip.minisig target\release\dist\ltocatalog-<version>.zip --latest --title "<name> plugin <version>" --notes-file notes.md
    ```
    The notes say what changed and end with the line `<!-- rustysalamander-program: <PROGRAM_MIN> .. <PROGRAM_MAX> -->`, the two constants of the plugin in `plugin\src\lib.rs` (either side left empty when the constant is empty): the program versions it works with, so an older program isn't offered it.
 
