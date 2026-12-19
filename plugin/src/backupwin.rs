@@ -123,6 +123,19 @@ pub struct TapeChoice {
     /// its retention ran out, or no files): *Tick the overwritable* ticks
     /// it.
     pub overwritable: bool,
+    /// It holds no LTFS volume: formatted when its turn comes, once the
+    /// person typed ERASE.
+    pub format: bool,
+}
+
+/// The ticked tapes that have to be formatted.
+fn to_format(tapes: &[TapeChoice]) -> Vec<&str> {
+    tapes.iter().filter(|t| t.ticked && t.format).map(|t| t.barcode.as_str()).collect()
+}
+
+/// Why a job with unformatted tapes ticked can't start yet.
+pub(crate) fn not_confirmed() -> String {
+    trf("Tapes that aren't formatted are ticked: type {word} to confirm that they are formatted, or untick them.", &[("word", &crate::ERASE)])
 }
 
 /// What *Tick the overwritable* does.
@@ -141,6 +154,11 @@ fn tick_overwritable(tapes: &mut [TapeChoice]) {
 pub(crate) fn sure_fill(dark: bool) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(60, 180, 90, if dark { 40 } else { 48 })
 }
+
+/// What ticking unformatted tapes does (also when tapes are chosen later,
+/// `tapeswin`).
+pub(crate) const TO_FORMAT_TEXT: &str =
+    n_("To be formatted: {tapes}. Each is formatted when its turn comes, which erases what is on it. One found to hold LTFS files is left alone.");
 
 /// What a green tape means.
 pub(crate) const SURE_TEXT: &str =
@@ -173,6 +191,9 @@ pub struct Choice {
     pub retention_days: u32,
     pub items: Vec<PathBuf>,
     pub tapes: Vec<String>,
+    /// The person confirmed that the unformatted ones among the tapes are
+    /// formatted.
+    pub format: bool,
 }
 
 impl Choice {
@@ -194,6 +215,7 @@ impl Choice {
             read_ahead,
             replace: !self.dated,
             retention_days: self.retention_days,
+            format: self.format,
         }
     }
 }
@@ -215,6 +237,8 @@ struct BackupWin {
     items: Vec<(PathBuf, bool, bool)>,
     tapes: Vec<TapeChoice>,
     tapes_note: Option<String>,
+    /// ERASE, typed to format the unformatted tapes ticked.
+    confirm: String,
     /// How tall the lists of files and of tapes are (both the same).
     list_height: f32,
     /// Why Start can't start yet.
@@ -244,6 +268,7 @@ impl BackupWin {
             items: setup.items.into_iter().map(|p| (p.clone(), true, p.is_dir())).collect(),
             tapes: setup.tapes,
             tapes_note: setup.tapes_note,
+            confirm: String::new(),
             list_height: LIST_HEIGHT,
             error: None,
             browsing: None,
@@ -267,6 +292,10 @@ impl BackupWin {
         }
         folder_name(&self.name, self.archive)?;
         let retention_days = retention_days(&self.retention)?;
+        let format = !to_format(&self.tapes).is_empty();
+        if format && !self.confirm.trim().eq_ignore_ascii_case(crate::ERASE) {
+            return Err(not_confirmed());
+        }
         Ok(Choice {
             archive: self.archive,
             archive_only: self.archive_only,
@@ -278,6 +307,7 @@ impl BackupWin {
             retention_days,
             items,
             tapes: self.tapes.iter().filter(|t| t.ticked).map(|t| t.barcode.clone()).collect(),
+            format,
         })
     }
 
@@ -335,7 +365,7 @@ fn halves(ui: &mut egui::Ui, width: f32, mut add: impl FnMut(&mut egui::Ui, usiz
 
 /// A list's scrolling box: always `height` tall and as wide as there is
 /// room, so the files and the tapes side by side are the same size.
-fn list_box(ui: &mut egui::Ui, id: &str, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn list_box(ui: &mut egui::Ui, id: &str, height: f32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none().stroke(ui.visuals().widgets.noninteractive.bg_stroke).inner_margin(4.0).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt(id).min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -391,6 +421,17 @@ impl Content for BackupWin {
         // can't start
         egui::TopBottomPanel::bottom("buttons").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.label(RichText::new(tr(crate::POOL_TEXT)).weak());
+            let format = to_format(&self.tapes).join(", ");
+            if !format.is_empty() {
+                ui.add_space(GAP_SMALL);
+                ui.label(trf(TO_FORMAT_TEXT, &[("tapes", &format)]));
+                ui.horizontal(|ui| {
+                    ui.label(trf("Type {word} to confirm", &[("word", &crate::ERASE)]));
+                    if ui.add_enabled(!busy, sal_ui::layout::text_field(&mut self.confirm).desired_width(120.0)).changed() {
+                        self.error = None;
+                    }
+                });
+            }
             if let Some(e) = &self.error {
                 ui.add_space(GAP_SMALL);
                 ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
@@ -624,7 +665,8 @@ mod tests {
 
     fn win(items: Vec<PathBuf>) -> (BackupWin, Receiver<Option<Choice>>) {
         let (tx, rx) = channel();
-        let tape = |b: &str, label: &str, ticked: bool, sure: bool, overwritable: bool| TapeChoice { barcode: b.into(), label: label.into(), ticked, sure, overwritable };
+        let tape =
+            |b: &str, label: &str, ticked: bool, sure: bool, overwritable: bool| TapeChoice { barcode: b.into(), label: label.into(), ticked, sure, overwritable, format: false };
         let tapes = vec![
             tape("LTO001L5", "LTO001L5 (free 1.4 TB)", true, true, false),
             tape("LTO002L5", "LTO002L5", false, false, false),
@@ -657,6 +699,7 @@ mod tests {
             retention_days: 0,
             items: vec![],
             tapes: vec![],
+            format: false,
         };
         let o = c.options(InterimIndex::DataPartition, 0);
         assert!(o.verify && o.delete == DeleteSource::Auto && o.retention_days == 0);
@@ -718,6 +761,31 @@ mod tests {
         let (open, _) = frame(&mut w, &ctx, enter);
         assert!(!open);
         assert_eq!(rx.recv().unwrap().expect("started").tapes, ["LTO003L5", "LTO004L5"]);
+    }
+
+    /// An unformatted tape ticked: Start waits for ERASE, and says so;
+    /// unticked, nothing is asked.
+    #[test]
+    fn unformatted_tapes_are_confirmed() {
+        let ctx = egui::Context::default();
+        sal_ui::layout::apply(&ctx);
+        let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let blank = |ticked| TapeChoice { barcode: "NEW001L5".into(), label: "NEW001L5".into(), ticked, sure: false, overwritable: false, format: true };
+        let (mut w, rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        w.tapes.push(blank(true));
+        assert!(frame(&mut w, &ctx, enter()).0 && w.error.as_deref().is_some_and(|e| e.contains("ERASE")));
+        w.confirm = "yes".into();
+        assert!(frame(&mut w, &ctx, enter()).0);
+        w.confirm = " erase".into();
+        assert!(!frame(&mut w, &ctx, enter()).0);
+        let c = rx.recv().unwrap().expect("started");
+        assert_eq!((c.tapes.as_slice(), c.format), (["LTO001L5".to_string(), "NEW001L5".to_string()].as_slice(), true));
+        assert!(c.options(InterimIndex::DataPartition, 0).format);
+        let (mut w, rx) = win(vec![PathBuf::from("C:\\data\\a.txt")]);
+        w.tapes.push(blank(false));
+        tick_overwritable(&mut w.tapes);
+        assert!(!frame(&mut w, &ctx, enter()).0, "not among the overwritable");
+        assert!(!rx.recv().unwrap().expect("started").format);
     }
 
     /// The retention typed: days, empty is none, nonsense refused (and

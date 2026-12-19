@@ -91,7 +91,7 @@ pub fn backup(r: &BackupReport, opts: BackupOptions, items: &[PathBuf]) -> Repor
     let found = trf("Found: {folders} folders, {files} files ({size}).", &[("folders", &r.total_folders), ("files", &r.total_files), ("size", &size_text(r.total_bytes))]);
     let tapes: Vec<String> =
         r.tapes.iter().map(|t| trf("{barcode}: {files} files, {size}", &[("barcode", &t.barcode), ("files", &t.files), ("size", &size_text(t.bytes))])).collect();
-    let problems: [(String, Vec<String>); 4] = [
+    let problems: [(String, Vec<String>); 5] = [
         (trf("Tapes that failed, noted as damaged in the catalog ({n}):", &[("n", &r.failed_tapes.len())]), r.failed_tapes.iter().map(|(b, why)| format!("{b}: {why}")).collect()),
         (trf("Left out, larger than a whole tape ({n}):", &[("n", &r.too_big.len())]), r.too_big.iter().map(|p| p.display().to_string()).collect()),
         (trf("Couldn't be read ({n}):", &[("n", &r.unreadable.len())]), r.unreadable.iter().map(|(p, why)| format!("{}: {why}", p.display())).collect()),
@@ -99,6 +99,7 @@ pub fn backup(r: &BackupReport, opts: BackupOptions, items: &[PathBuf]) -> Repor
             trf("Archive attribute left set: changed while backed up, or it can't be changed ({n}):", &[("n", &r.not_cleared.len())]),
             r.not_cleared.iter().map(|p| p.display().to_string()).collect(),
         ),
+        (trf("Tapes chosen that weren't used ({n}):", &[("n", &r.not_used.len())]), r.not_used.iter().map(|(b, why)| format!("{b}: {}", crate::why_not_text(*why))).collect()),
     ];
 
     // the summary: the tapes (and those that failed, with why), and how
@@ -118,6 +119,10 @@ pub fn backup(r: &BackupReport, opts: BackupOptions, items: &[PathBuf]) -> Repor
     if !r.failed_tapes.is_empty() {
         summary.push(problems[0].0.clone());
         first(&mut summary, &problems[0].1, FIRST_TAPES);
+    }
+    if !r.not_used.is_empty() {
+        summary.push(problems[4].0.clone());
+        first(&mut summary, &problems[4].1, FIRST_TAPES);
     }
     let counts = [
         (r.too_big.len(), trf("Left out, larger than a whole tape: {n}", &[("n", &r.too_big.len())])),

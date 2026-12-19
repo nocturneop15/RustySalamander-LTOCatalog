@@ -48,7 +48,8 @@ fn browse_copy_in_and_out() {
     assert!(matches!(p.run("open", &Values::new()).unwrap(), Reply::Mount(_)));
     // the library's tapes appear after an inventory, not yet imported
     assert!(matches!(p.run("inventory", &Values::new()).unwrap(), Reply::Message(m) if m.contains("LTO001L5")));
-    assert_eq!(p.list(&r, "").unwrap().items.len(), 6);
+    assert_eq!(names(&p.list(&r, "").unwrap()), ["By job", "By tape"]);
+    assert_eq!(p.list(&r, "By tape").unwrap().items.len(), 6);
     let e = p.list(&r, "LTO001L5").unwrap_err();
     assert!(e.to_string().contains("not in the catalog"), "{e}");
 
@@ -210,7 +211,7 @@ fn starts_through_the_program() {
     assert_eq!(p.id(), "ltocatalog");
     assert_eq!(p.commands().len(), 14);
     p.run("inventory", &Values::new()).unwrap();
-    assert_eq!(p.list(&root(), "").unwrap().items.len(), 6);
+    assert_eq!(p.list(&root(), "By tape").unwrap().items.len(), 6);
     assert!(dir.join("cat.sqlite").exists() && dir.join("sim.bin").exists());
     drop(p);
     unsafe { std::env::remove_var("LTOCATALOG_SIM") };
@@ -222,8 +223,10 @@ fn starts_through_the_program() {
 #[test]
 fn language_files_match_the_code() {
     // each source up to its tests
-    let code: Vec<&str> =
-        [include_str!("lib.rs"), include_str!("ask.rs"), include_str!("report.rs"), include_str!("backupwin.rs")].iter().map(|f| f.split("#[cfg(test)]").next().unwrap()).collect();
+    let code: Vec<&str> = [include_str!("lib.rs"), include_str!("ask.rs"), include_str!("report.rs"), include_str!("backupwin.rs"), include_str!("tapeswin.rs")]
+        .iter()
+        .map(|f| f.split("#[cfg(test)]").next().unwrap())
+        .collect();
     let code = code.join("\n");
     // a text rustfmt put on the line after its call: as on the same line
     let mut joined = String::with_capacity(code.len());
@@ -429,7 +432,7 @@ fn a_command_reports_its_steps_and_cancels() {
     // Cancel stay the job's
     assert_eq!(p.alongside(), ["open", "search", "search_do"]);
     assert!(matches!(p.run("open", &Values::new()).unwrap(), Reply::Mount(_)));
-    assert!(!p.list(&root(), "").unwrap().items.is_empty(), "the tapes are listed");
+    assert!(!p.list(&root(), "By tape").unwrap().items.is_empty(), "the tapes are listed");
     assert!(matches!(p.run("search", &Values::new()).unwrap(), Reply::Form(f) if f.command == "search_do"));
     assert!(matches!(p.run("search_do", &vals(&[("text", "nowhere")])).unwrap(), Reply::Message(_)));
     let a = p.activity(Path::new(""));
@@ -628,7 +631,8 @@ fn a_folder_is_backed_up_through_the_form() {
     let pick = f.fields.iter().find(|f| f.id == "pick:0").unwrap();
     assert_eq!((pick.label.as_str(), pick.value.as_str()), (src.display().to_string().as_str(), "1"), "the other panel's folder");
     let tapes: Vec<&str> = f.fields.iter().filter(|f| f.id.starts_with("tape:")).map(|f| f.label.as_str()).collect();
-    assert_eq!(tapes.len(), 2, "only LTFS tapes: {tapes:?}");
+    assert!(tapes.iter().all(|l| l.contains("to be formatted") != (l.contains("LTO001L5") || l.contains("LTO002L5"))), "{tapes:?}");
+    assert!(tapes.len() > 2 && f.fields.iter().any(|f| f.id == "confirm"), "the unformatted ones too: {tapes:?}");
     assert!(tapes.iter().any(|l| l.contains("LTO002L5") && l.contains("Note: shelf 3") && l.contains("free")), "{tapes:?}");
     // nothing typed: refused
     assert_eq!(p.run("backup_do", &vals(&[("tape:LTO002L5", "1")])).unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -639,6 +643,13 @@ fn a_folder_is_backed_up_through_the_form() {
     let names: Vec<&str> = set.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names.iter().all(|n| n.starts_with("Backup ") && n.contains("\\dokumenty\\")), "{names:?}");
+    // an unformatted tape: only once ERASE is typed
+    let blank = [("folder", folder.as_str()), ("what", "all"), ("tape:LTO003L5", "1")];
+    let Reply::Message(m) = p.run("backup_do", &vals(&blank)).unwrap() else { panic!() };
+    assert!(m.contains("The backup didn't start:") && m.contains("type ERASE"), "{m}");
+    assert!(!p.archive().catalog.lock().unwrap().tape("LTO003L5").unwrap().unwrap().is_ltfs());
+    let Reply::Message(m) = p.run("backup_do", &vals(&[blank[0], blank[1], blank[2], ("confirm", "erase")])).unwrap() else { panic!() };
+    assert!(m.contains("LTO003L5: 2 files"), "{m}");
     // archive-only, attributes cleared: nothing left
     let Reply::Message(m) = p.run("backup_do", &vals(&[("folder", &folder), ("what", "archive"), ("clear", "1"), ("tape:LTO002L5", "1")])).unwrap() else { panic!() };
     assert!(m.contains("Nothing to back up"), "{m}");
@@ -848,4 +859,134 @@ fn every_job_has_its_own_log() {
     assert!(text.contains("command inventory"), "{text}");
     assert!(text.contains("format: logged in") && text.contains("command format_do: done; its log"), "{text}");
     assert!(!text.contains("command format_do: confirm=") && !text.contains("backup done:"), "the jobs' lines are in their logs:\n{text}");
+}
+
+/// The catalog by tape and by job: a job on two tapes is one folder tree;
+/// copied out of it, each file comes from its tape, under the job's own
+/// path, and a tape that isn't there is asked for (and may be skipped);
+/// nothing is changed there. A tape's files are the same by either path.
+#[test]
+fn the_catalog_is_browsed_by_tape_and_by_job() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a2 = asked.clone();
+    let (sim, p, dir) = plugin(Some(Box::new(move |b: &str, skip, _: &Places| {
+        a2.lock().unwrap().push((b.to_owned(), skip));
+        Answer::Skip
+    })));
+    let r = root();
+    let go = &mut |_: u64, _: u64| true;
+    for b in ["LTO001L5", "LTO002L5"] {
+        p.archive().format(b, b, &JobUi::new(&p, &AtomicBool::new(false))).unwrap();
+    }
+    let file = |name: &str, data: &str| {
+        let f = dir.join(name);
+        fs::write(&f, data).unwrap();
+        f
+    };
+    let (one, two, loose) = (file("one.txt", "first tape"), file("two.txt", "second tape"), file("loose.txt", "x"));
+    // copied in through the view of tapes
+    p.add(&r, &[(one, r"By tape\LTO001L5\Backup 1\docs\one.txt".into()), (loose, r"By tape\LTO001L5\loose.txt".into())], go).unwrap();
+    p.add(&r, &[(two, r"LTO002L5\Backup 1\docs\two.txt".into())], go).unwrap();
+    assert_eq!(names(&p.list(&r, r"By tape\LTO001L5").unwrap()), [r"By tape\LTO001L5\Backup 1", r"By tape\LTO001L5\loose.txt"]);
+    assert_eq!(names(&p.list(&r, "LTO001L5").unwrap()), [r"LTO001L5\Backup 1", r"LTO001L5\loose.txt"], "a path from before the views");
+    p.archive().rescan(&lto_archive::NoUi).unwrap();
+    assert_eq!(p.marks(&r, "By tape").len(), 2, "the tapes are green there");
+    assert!(p.marks(&r, "").is_empty() && p.marks(&r, "By job").is_empty());
+
+    assert_eq!(names(&p.list(&r, "By job").unwrap()), [r"By job\Backup 1"]);
+    assert_eq!(names(&p.list(&r, r"By job\Backup 1\docs").unwrap()), [r"By job\Backup 1\docs\one.txt", r"By job\Backup 1\docs\two.txt"]);
+    assert_eq!(p.list(&r, r"By job\Nothing").unwrap_err().kind(), io::ErrorKind::NotFound);
+
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mut last = (0, 0);
+    p.extract(&r, &[r"By job\Backup 1".into()], &out, &mut |d, t| {
+        last = (d, t);
+        true
+    })
+    .unwrap();
+    let docs = out.join("By job").join("Backup 1").join("docs");
+    assert_eq!((fs::read(docs.join("one.txt")).unwrap(), fs::read(docs.join("two.txt")).unwrap()), (b"first tape".to_vec(), b"second tape".to_vec()));
+    assert_eq!(last, (21, 21));
+    p.extract(&r, &[r"By tape\LTO001L5\loose.txt".into()], &out, go).unwrap();
+    assert!(out.join("By tape").join("LTO001L5").join("loose.txt").is_file());
+    struct Names(Vec<String>);
+    impl Sink for Names {
+        fn begin(&mut self, inner: &str, _: u64) -> bool {
+            self.0.push(inner.into());
+            true
+        }
+        fn write(&mut self, _: &[u8]) -> bool {
+            true
+        }
+    }
+    let mut got = Names(Vec::new());
+    p.stream(&r, &[r"By job\Backup 1\docs\two.txt".into()], &mut got).unwrap();
+    assert_eq!(got.0, [r"By job\Backup 1\docs\two.txt"]);
+
+    // one of its tapes isn't there: asked for; skipped, the rest is copied
+    assert!(asked.lock().unwrap().is_empty());
+    p.run("unload", &Values::new()).unwrap();
+    sim.remove("LTO002L5").unwrap();
+    p.archive().inventory(false).unwrap();
+    let out = dir.join("out2");
+    fs::create_dir_all(&out).unwrap();
+    let e = p.extract(&r, &[r"By job\Backup 1".into()], &out, go).unwrap_err();
+    assert!(e.to_string().contains("LTO002L5"), "{e}");
+    assert_eq!(*asked.lock().unwrap(), [("LTO002L5".to_string(), true)]);
+    let docs = out.join("By job").join("Backup 1").join("docs");
+    assert!(docs.join("one.txt").is_file() && !docs.join("two.txt").exists());
+
+    // nothing is changed through a job, nor next to the tapes and views
+    let f = dir.join("one.txt");
+    for inner in [r"By job\Backup 1\new", r"By job\new", "By tape", r"By tape\NEW", "new"] {
+        assert!(p.add(&r, &[(f.clone(), inner.into())], go).is_err(), "{inner}");
+        assert!(p.mkdir(&r, inner, go).is_err(), "{inner}");
+    }
+    let e = p.delete(&r, &[r"By job\Backup 1".into()], go).unwrap_err();
+    assert!(e.to_string().contains("By tape"), "{e}");
+    assert!(p.rename(&r, r"By job\Backup 1", r"By job\Backup 2", go).is_err());
+    p.rename(&r, r"By tape\LTO001L5\loose.txt", r"By tape\LTO001L5\tight.txt", go).unwrap();
+
+    // the commands on tapes: the tape selected by tape, none by job
+    let chosen = |inner: &str| chosen_tapes(&[("selected".to_string(), sal_plugin_api::ui::encode(&[sal_plugin_api::ui::path_value(&r.join(inner))]))].into());
+    assert_eq!(chosen(r"By tape\LTO001L5"), ["LTO001L5"]);
+    assert_eq!(chosen("LTO001L5"), ["LTO001L5"]);
+    assert!(chosen("By tape").is_empty() && chosen(r"By job\Backup 1").is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An older catalog is copied and upgraded when the plugin opens it, and
+/// Status names the copy; one of a newer plugin is refused, with the
+/// settings as they were.
+#[test]
+fn the_catalog_is_upgraded_after_a_copy() {
+    let (_sim, p, dir) = plugin(None);
+    let old = dir.join("old.sqlite");
+    drop(Catalog::open(&old).unwrap());
+    let schema = |file: &Path, v: &str| {
+        rusqlite::Connection::open(file).unwrap().execute("UPDATE meta SET value = ?1 WHERE key = 'schema'", [v]).unwrap();
+    };
+    schema(&old, "1");
+    let with = |file: &Path| Settings { catalog: file.display().to_string(), ..Settings::default() };
+    let a = open_archive(&dir, &with(&old)).unwrap();
+    let up = a.catalog.lock().unwrap().upgraded().unwrap().clone();
+    assert!(dir.join(&up.copy).is_file());
+    *p.archive.lock().unwrap() = Arc::new(a);
+    *p.settings.lock().unwrap() = with(&old);
+    let Reply::Message(m) = p.run("status", &Values::new()).unwrap() else { panic!() };
+    assert!(m.contains("from schema 1 to 2") && m.contains(&dir.join(&up.copy).display().to_string()), "{m}");
+
+    let newer = dir.join("newer.sqlite");
+    drop(Catalog::open(&newer).unwrap());
+    schema(&newer, "99");
+    let e = open_archive(&dir, &with(&newer)).err().unwrap();
+    assert!(e.contains("newer version of this plugin") && e.contains("99"), "{e}");
+    let mut input = Values::new();
+    input.insert("catalog".into(), newer.display().to_string());
+    let e = p.run("settings_do", &input).err().unwrap();
+    assert!(e.to_string().contains("newer version of this plugin"), "{e}");
+    assert_eq!(p.settings.lock().unwrap().catalog, old.display().to_string());
+    drop(p);
+    fs::remove_dir_all(&dir).unwrap();
 }

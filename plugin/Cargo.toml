@@ -30,3 +30,5 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Cont
 [dev-dependencies]
 # the hostile inputs every field is tested with
 sal-core.workspace = true
+# a catalog made to look like another version's
+rusqlite = { version = "0.40", features = ["bundled"] }

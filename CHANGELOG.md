@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.8-beta (2026-12-19)
+
+- **A backup can start on tapes that aren't formatted yet:** *Back up or archive…* lists them too, marked *to be formatted*. Ticking any asks to type ERASE, once for all; each is formatted when its turn comes, and one that turns out to hold LTFS files is left alone. `ltocat backup` and `archive` take their barcodes as well, and always ask. The report names the chosen tapes that weren't used, and why.
+- **A backup whose tapes are full offers every tape in the libraries and drives**, not only one in the mail slot: a magazine changed for new tapes shows up by itself. Tick the tapes to go on with; blank and never-read ones are confirmed all at once (type ERASE) and formatted when their turn comes. A tape that can't be used is greyed out with the reason. One taken for blank that holds LTFS files is left alone. `ltocat` lists the same tapes and has the barcodes typed.
+- **A full magazine no longer stops a job from emptying a drive:** when a tape in a drive had no free slot to go back to (the magazine was changed meanwhile), every tape of the job failed with *no free slot*. It now goes into the mail slot. With no room there either, the job stops at once and names the tape; the tapes chosen aren't counted as failed, and the tape stays loaded.
+- **Blank tapes are no longer taken from the pool one by one**, each with its own question: they are chosen in that window.
+- **The status bar says that the backup waits for you** from the first such question; before, it kept showing the last operation.
+- **The catalog opens on two folders, By tape and By job.** By tape is what it was. By job shows each backup or archive as one folder, whichever tapes it is on; copying out of it reads each file from its tape and asks for a tape that isn't there. It is only for browsing and copying out. Saved paths that start with a barcode still work.
+- **The catalog is copied before it is upgraded.** Its schema has a version that is now checked before anything is written: an older catalog is copied next to it (`catalog.schema-1.<date>-<time>.sqlite`), the copy checked, and only then upgraded, all or nothing. *Library status*, the log and `ltocat` name the copy. A newer version's catalog, or a file that is no catalog, is refused and not changed. This version upgrades every catalog once, from 1 to 2; 0.5.7 can still open it.
+
 ## 0.5.7-beta (2026-12-15)
 
 - **A cartridge known only by a guess is used once the person says so:** in a standalone drive, a tape whose memory holds no barcode, taken for the catalog's one tape not yet imported whose barcode its LTFS label's serial begins, was used as that tape unasked. A job now asks first (*Which tape is it?*; `ltocat` has the barcode typed); yes writes the barcode into the cartridge's memory, so it is asked once. The log says how each cartridge was told (from its memory, its volume, or GUESSED).

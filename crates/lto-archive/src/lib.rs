@@ -44,7 +44,7 @@ mod prefetch;
 pub mod restore;
 pub use backup::{
     archive_set, archive_set_name, backup_set_name, clear_archive, dated, delete_source, set_archive, set_folder, BackupOptions, BackupReport, DeleteReport, DeleteSource,
-    FileDone, FileId, InterimIndex, NewTapeProblem, TapeDone, COMMIT_EVERY,
+    FileDone, FileId, Fit, InterimIndex, NewTapes, OfferedTape, Offers, TapeDone, TapesAnswer, WhyNot, COMMIT_EVERY,
 };
 
 /// What to do about a tape that no library or drive has.
@@ -56,10 +56,6 @@ pub enum Answer {
     Skip,
     /// Stop the job.
     Cancel,
-    /// Scan the libraries' barcodes again and look at every tape in them
-    /// (a magazine of fresh tapes put in): an answer to [`Ui::new_tape`];
-    /// elsewhere taken as [`Answer::Retry`].
-    Rescan,
 }
 
 /// What a job is doing now, for the person to follow it (the program's
@@ -87,7 +83,7 @@ pub enum Step<'a> {
     /// second (loading tapes and writing indexes not counted; None before
     /// any data was written).
     Backup { tape: &'a str, files: (u64, u64), bytes: (u64, u64), speed: Option<u64> },
-    /// Waiting for a new tape for a backup to show up in a mail slot.
+    /// Waiting for the person to choose new tapes for a backup.
     NewTape,
     /// Scanning the libraries' barcodes again (the person asked, after
     /// changing magazines).
@@ -171,23 +167,16 @@ pub trait Ui {
     /// they hold). `skip` says whether skipping it is possible (a read of
     /// several tapes).
     fn missing_tape(&self, barcode: &str, tape: Option<&Tape>, skip: bool, places: &Places) -> Answer;
-    /// A backup's tapes are full and `left` bytes are still to go: ask for
-    /// a new tape (Retry: it was put in; Rescan: the libraries' tapes were
-    /// changed, scan them again and use the fresh ones; anything else stops
-    /// the backup). `problem` says why the last one put in wasn't taken.
-    /// The default stops.
-    fn new_tape(&self, left: u64, places: &Places, problem: Option<NewTapeProblem>) -> Answer {
-        let _ = (left, places, problem);
-        Answer::Cancel
-    }
-    /// The new tape put in for a backup isn't an LTFS volume (blank, or
-    /// another format): Retry formats it and uses it, Skip asks for another
-    /// tape, Cancel stops the backup. The default stops.
+    /// A backup's tapes are full: have the person choose others from those
+    /// in the libraries and drives ([`NewTapes::look`] lists them; call it
+    /// again while waiting: tapes may be put in meanwhile). The default
+    /// stops the backup.
     ///
-    /// **Destructive:** Retry erases the tape.
-    fn confirm_format(&self, barcode: &str) -> Answer {
-        let _ = barcode;
-        Answer::Cancel
+    /// **Destructive:** `format` in the answer erases the chosen tapes that
+    /// hold no LTFS volume (blank, or another format).
+    fn new_tapes(&self, ask: &NewTapes) -> TapesAnswer {
+        let _ = ask;
+        TapesAnswer::Stop
     }
     /// A backup's tapes are full, and `tape` holds files but may be
     /// overwritten (its settings let it be, and its retention has run out):
@@ -374,6 +363,12 @@ pub enum Error {
         tape: String,
         belongs_to: Option<String>,
     },
+    /// A library's drive can't be emptied for the next tape: every slot and
+    /// the mail slot are full. Nothing is wrong with the tape asked for.
+    NoRoom {
+        tape: String,
+        drive: String,
+    },
     Cancelled,
     Library(lto_scsi::Error),
     Ltfs(ltfs::Error),
@@ -412,6 +407,7 @@ impl std::fmt::Display for Error {
                 }
                 write!(f, "; nothing was done to it and the catalog wasn't changed. Run an inventory; if the tape was formatted again by another program, forget it (take it out of the catalog), then import it")
             }
+            Error::NoRoom { tape, drive } => write!(f, "{}", lto_scsi::library::no_room_text(tape, drive)),
             Error::Cancelled => write!(f, "cancelled"),
             Error::Library(e) => write!(f, "{e}"),
             Error::Ltfs(e) => write!(f, "{e}"),
@@ -803,6 +799,10 @@ impl Archive {
                     return Ok(Some(l));
                 }
                 Err(LoadError::Cancelled) => return Err(Error::Cancelled),
+                Err(LoadError::NoRoom { tape, drive }) => {
+                    log!("acquire {barcode}: no room to put away {tape}, in {drive}");
+                    return Err(Error::NoRoom { tape, drive });
+                }
                 Err(LoadError::Scsi(e)) => {
                     log!("acquire {barcode}: failed: {e}");
                     return Err(e.into());
@@ -825,7 +825,7 @@ impl Archive {
                     let answer = ui.missing_tape(barcode, tape.as_ref(), skip, &places);
                     log!("acquire {barcode}: asked for it, answer {answer:?}");
                     match answer {
-                        Answer::Retry | Answer::Rescan => {
+                        Answer::Retry => {
                             // pressed before the library read its mail slot: wait for that
                             waited = true;
                             self.settle(site, barcode, &identify, ui, RETRY_WAIT)?;

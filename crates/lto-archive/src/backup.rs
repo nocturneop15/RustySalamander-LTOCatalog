@@ -5,12 +5,12 @@
 //! deletes from disk the files found the same.
 //! When a tape is full the backup goes on with the next tape ticked, then
 //! with tapes from the pool (the catalog's tapes whose settings let them
-//! take the backup: see [`Archive::pool_tape`]), then with new tapes asked
-//! for through a mail slot. When a tape fails (it
+//! take the backup: see [`Archive::pool_tape`]), then with tapes the person
+//! chooses from those in the libraries and drives ([`Ui::new_tapes`]). When a tape fails (it
 //! can't be read or written), the person can go on with another one: what
 //! that tape's index doesn't hold is written again there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
 use crate::prefetch::Prefetch;
@@ -47,6 +47,10 @@ pub struct BackupOptions {
     /// by itself afterwards. Set before the first file goes onto the tape,
     /// so a job cut short leaves what it wrote kept too.
     pub retention_days: u32,
+    /// The person confirmed that the tapes given which hold no LTFS volume
+    /// are formatted, each when its turn comes ([`Archive::unformatted`]).
+    /// Otherwise such a tape is refused before anything is done.
+    pub format: bool,
 }
 
 impl BackupOptions {
@@ -140,6 +144,9 @@ pub struct BackupReport {
     /// Tapes that failed during the backup, with why; the backup went on
     /// with others (or stopped: [`Self::error`]).
     pub failed_tapes: Vec<(String, String)>,
+    /// Tapes the person chose that weren't used, and why (those that failed
+    /// are in [`Self::failed_tapes`]).
+    pub not_used: Vec<(String, WhyNot)>,
     /// Why the backup stopped before everything was written, other than
     /// the person's Cancel; what was written is on the tapes.
     pub error: Option<String>,
@@ -537,19 +544,79 @@ impl BackupReport {
     }
 }
 
-/// Why a new tape put in for a backup can't be used.
+/// Why a tape can't be chosen for a backup whose tapes are full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewTapeProblem<'a> {
-    /// No tape that wasn't used yet showed up in a mail slot or drive.
-    NothingNew,
-    /// It holds files (that its settings don't let be erased, or the
-    /// person kept).
-    HasData(&'a str),
-    /// Its settings say it takes no new files (it isn't appendable).
-    Closed(&'a str),
-    /// The libraries were scanned again, and no tape in them can take the
-    /// backup.
-    NothingAfterRescan,
+pub enum WhyNot {
+    /// It holds files, and its settings (or its retention) don't let them
+    /// be erased.
+    HasFiles,
+    /// No room for the next file, or this job filled it.
+    Full,
+    /// The backup's folder is already on it, from another backup.
+    SameFolder,
+    /// Its settings say it takes no new files.
+    NotAppendable,
+    WriteProtected,
+    /// The catalog holds something against it.
+    Damaged,
+    /// More than one cartridge carries its barcode.
+    Duplicate,
+    /// It failed in this job.
+    Failed,
+    /// It isn't in a library or drive (any more).
+    Gone,
+    /// It has to be formatted, and the person didn't confirm that.
+    NotConfirmed,
+}
+
+/// Whether a tape can be chosen for a backup whose tapes are full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// An LTFS volume the backup is added to; nothing is erased.
+    Ready,
+    /// Blank, in another format, or never read: formatted once the person
+    /// confirmed it, if it holds no files.
+    Unformatted,
+    No(WhyNot),
+}
+
+/// A tape in the libraries and drives, as offered to the person.
+#[derive(Debug, Clone)]
+pub struct OfferedTape {
+    pub tape: Tape,
+    /// The catalog is sure about it ([`Archive::sure_of`]).
+    pub sure: bool,
+    pub fit: Fit,
+}
+
+/// The tapes in the libraries and drives now (no cleaning cartridges).
+#[derive(Debug, Clone, Default)]
+pub struct Offers {
+    pub tapes: Vec<OfferedTape>,
+    /// A library is still taking in what was put into it: more may come.
+    pub busy: bool,
+    pub places: Places,
+}
+
+/// A backup's tapes are full: what [`Ui::new_tapes`] is asked.
+pub struct NewTapes<'a> {
+    /// Bytes still to back up.
+    pub left: u64,
+    /// Tapes chosen before that weren't used, and why.
+    pub refused: &'a [(String, WhyNot)],
+    /// Look at the libraries and drives; `true` has the libraries scan
+    /// every barcode again first (minutes).
+    pub look: &'a dyn Fn(bool) -> Result<Offers>,
+}
+
+/// The person's answer to [`Ui::new_tapes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapesAnswer {
+    /// Go on with these, in barcode order. `format`: the person confirmed
+    /// that the unformatted ones among them are formatted.
+    Use { tapes: Vec<String>, format: bool },
+    /// Stop the backup.
+    Stop,
 }
 
 /// How a tape from the pool is used.
@@ -557,11 +624,6 @@ pub enum NewTapeProblem<'a> {
 enum PoolUse {
     /// An LTFS volume with room: the backup is added to it.
     Append,
-    /// In a library, never read (after a rescan: a fresh tape put in): read
-    /// first, then used as what it turns out to be.
-    Unknown,
-    /// Blank (or another format): formatted once the person confirms.
-    Blank,
     /// Its files may be erased (overwritable, retention run out): formatted
     /// once the person confirms.
     Reuse,
@@ -805,9 +867,11 @@ struct Run {
     written: u64,
     writing: std::time::Duration,
     report: BackupReport,
-    /// The person had the libraries scanned again (fresh tapes put in): the
-    /// tapes in them the catalog never read are in the pool too.
-    rescanned: bool,
+    /// Tapes this backup went onto (they are full, or failed).
+    used: Vec<String>,
+    /// Tapes the person chose that weren't used, and why: said when tapes
+    /// are asked for again.
+    refused: Vec<(String, WhyNot)>,
 }
 
 /// How far a backup had got when a tape's index was last written: what a
@@ -833,6 +897,16 @@ pub(crate) fn speed(bytes: u64, took: std::time::Duration) -> Option<u64> {
 }
 
 impl Run {
+    /// A tape the person chose isn't used.
+    fn refuse(&mut self, barcode: &str, why: WhyNot) {
+        log!("{}: {barcode}, chosen, isn't used: {why:?}", self.opts.job());
+        self.refused.push((barcode.to_owned(), why));
+        let said = self.report.not_used.iter().any(|(b, w)| b.eq_ignore_ascii_case(barcode) && *w == why);
+        if why != WhyNot::Failed && !said {
+            self.report.not_used.push((barcode.to_owned(), why));
+        }
+    }
+
     /// Room a tape needs to be worth loading: the next file's (a tape with
     /// less fills at once).
     fn need(&self) -> u64 {
@@ -1294,11 +1368,36 @@ impl Run {
     }
 }
 
+/// Why a backup can't write onto a tape, whatever is on it.
+fn closed(site: &Site, t: &Tape) -> Option<WhyNot> {
+    if site.duplicated(&t.barcode).is_some() {
+        Some(WhyNot::Duplicate)
+    } else if !t.condition.is_empty() {
+        Some(WhyNot::Damaged)
+    } else if t.write_protected {
+        Some(WhyNot::WriteProtected)
+    } else if !t.appendable {
+        Some(WhyNot::NotAppendable)
+    } else {
+        None
+    }
+}
+
 impl Archive {
+    /// The tapes in the libraries and drives that hold no LTFS volume as
+    /// far as the catalog knows (blank, in another format, or never read),
+    /// and that a backup can format and use ([`BackupOptions::format`]).
+    pub fn unformatted(&self) -> Result<Vec<Tape>> {
+        let site = self.site()?;
+        let tapes = self.catalog.lock().unwrap().tapes()?;
+        Ok(tapes.into_iter().filter(|t| t.in_library() && !t.is_ltfs() && !t.barcode.to_uppercase().starts_with("CLN") && closed(&site, t).is_none()).collect())
+    }
+
     /// Back up the folder `src` into the folder `set` (see
     /// [`backup_set_name`]) on the tapes `tapes` (in barcode order; each an
-    /// LTFS volume the catalog knows), then on new tapes asked for through
-    /// [`Ui::new_tape`]. A file goes onto one tape whole; when a tape is full
+    /// LTFS volume the catalog knows, or, with [`BackupOptions::format`], a
+    /// tape to be formatted), then on tapes from the pool and those chosen
+    /// by the person through [`Ui::new_tapes`]. A file goes onto one tape whole; when a tape is full
     /// it goes onto the next. A file larger than a whole tape, or one that
     /// can't be read, is left out and reported.
     pub fn backup(&self, src: &Path, set: &str, tapes: &[String], opts: BackupOptions, ui: &dyn Ui) -> Result<BackupReport> {
@@ -1326,14 +1425,28 @@ impl Archive {
             log!("{job}: files are deleted only once read back from the tapes: the check is on");
             opts.verify = true;
         }
-        // the tapes ticked: LTFS volumes, in barcode order
+        // the tapes ticked, in barcode order: LTFS volumes, and those to be
+        // formatted once their turn comes
         let ticked: BTreeSet<String> = tapes.iter().map(|b| b.trim().to_uppercase()).filter(|b| !b.is_empty()).collect();
+        let mut blank: BTreeSet<String> = BTreeSet::new();
         for b in &ticked {
             let t = self.catalog.lock().unwrap().tape(b)?;
-            if !t.as_ref().is_some_and(|t| t.is_ltfs()) {
+            let ltfs = t.as_ref().is_some_and(|t| t.is_ltfs());
+            if !ltfs && !opts.format {
                 return Err(Error::NotLtfs(b.clone()));
             }
             self.may_append(b)?;
+            if !ltfs {
+                blank.insert(b.clone());
+            }
+        }
+        if !blank.is_empty() {
+            let can = self.unformatted()?;
+            if let Some(b) = blank.iter().find(|b| !can.iter().any(|t| t.barcode.eq_ignore_ascii_case(b))) {
+                return Err(Error::Refused(format!(
+                    "tape {b} can't be formatted for the backup: it is in no library or drive, it is noted as damaged or write-protected, or another cartridge carries its barcode"
+                )));
+            }
         }
         let mut report = BackupReport { set: set.to_owned(), checked: opts.verify, ..BackupReport::default() };
         let mut plan = Vec::new();
@@ -1376,12 +1489,13 @@ impl Archive {
             }
         }
         log!(
-            "job: {job} {} into \"{set}\", tapes ticked: {}; {}, Archive attribute {}, interim index: {}, read ahead: {}, check after writing: {}, delete from disk: {:?}; {} files, {}, {} folders, {} unreadable",
+            "job: {job} {} into \"{set}\", tapes ticked: {} (to be formatted: {}); {}, Archive attribute {}, interim index: {}, read ahead: {}, check after writing: {}, delete from disk: {:?}; {} files, {}, {} folders, {} unreadable",
             match base {
                 Some(src) => format!("\"{}\"", src.display()),
                 None => format!("the items {}", lto_scsi::log::list(roots.values().map(|p| format!("\"{}\"", p.display())))),
             },
             lto_scsi::log::list(ticked.iter()),
+            lto_scsi::log::list(blank.iter()),
             if opts.archive_only { "only files with the Archive attribute" } else { "all files" },
             if opts.clear_archive { "cleared" } else { "kept" },
             opts.interim_index.key(),
@@ -1405,10 +1519,11 @@ impl Archive {
             written: 0,
             writing: std::time::Duration::ZERO,
             report,
-            rescanned: false,
+            used: Vec::new(),
+            refused: Vec::new(),
         };
         // whatever stops it, the backup ends with its report
-        match self.onto_tapes(&mut run, &ticked, ui) {
+        match self.onto_tapes(&mut run, &ticked, &blank, ui) {
             Ok(()) => {}
             Err(Error::Cancelled) => run.report.cancelled = true,
             Err(e) => {
@@ -1459,42 +1574,56 @@ impl Archive {
         Ok(run.report)
     }
 
-    /// Write the backup onto the tapes ticked, in barcode order, then onto
-    /// tapes from the pool, then onto new ones asked for. A tape that fails
+    /// Write the backup onto the tapes ticked, in barcode order (those in
+    /// `blank` formatted first, each when its turn comes), then onto
+    /// tapes from the pool, then onto those the person chooses. A tape that fails
     /// is left: the person is asked whether to go on with another.
-    fn onto_tapes(&self, run: &mut Run, ticked: &BTreeSet<String>, ui: &dyn Ui) -> Result<()> {
+    fn onto_tapes(&self, run: &mut Run, ticked: &BTreeSet<String>, blank: &BTreeSet<String>, ui: &dyn Ui) -> Result<()> {
         let job = run.opts.job();
         let mut queue: Vec<String> = ticked.iter().cloned().collect();
         queue.reverse();
+        // those the person chose, and whether they confirmed formatting
+        let mut chosen: VecDeque<(String, bool)> = VecDeque::new();
         // tapes of this run, and tapes refused for it
         let mut seen: Vec<String> = ticked.iter().cloned().collect();
         while run.next < run.plan.len() {
             if ui.cancelled() {
                 return Err(Error::Cancelled);
             }
-            // a tape from the pool that isn't in a library may be skipped
-            // when it is asked for
-            let (barcode, pooled) = match queue.pop() {
-                Some(b) => (b, false),
-                None => match self.pool_tape(run, &mut seen, ui)? {
-                    Some(b) => (b, true),
-                    None => match self.new_backup_tape(run, &mut seen, ui)? {
-                        Some(b) => (b, false),
-                        None => return Err(Error::Cancelled),
-                    },
-                },
-            };
-            log!("{job}: onto {barcode}, from file {} of {}", run.done_files, run.report.total_files);
-            let r = match self.with_volume_or_skip(&barcode, ui, pooled, |v| run.onto(self, v, ui)) {
-                Ok(Some(e)) => Ok(e),
-                Ok(None) => {
-                    log!("{job}: {barcode} from the pool wasn't put in: skipped");
+            // a tape from the pool, or chosen, that isn't in a library (any
+            // more) may be skipped when it is asked for
+            let (barcode, skippable) = if let Some(b) = queue.pop() {
+                let format = blank.contains(&b);
+                if format && !self.prepare_chosen(run, &b, true, ui)? {
                     continue;
                 }
-                // Cancel when a tape of the pool was asked for stops the backup
-                Err(Error::NotInLibrary(b)) if pooled && b.eq_ignore_ascii_case(&barcode) => return Err(Error::Cancelled),
+                (b, format)
+            } else if let Some((b, format)) = chosen.pop_front() {
+                if !self.prepare_chosen(run, &b, format, ui)? {
+                    continue;
+                }
+                (b, true)
+            } else if let Some(b) = self.pool_tape(run, &mut seen, ui)? {
+                (b, true)
+            } else {
+                let Some(list) = self.new_tapes(run, ui)? else { return Err(Error::Cancelled) };
+                // the pool doesn't take one the person's choice was refused for
+                seen.extend(list.iter().map(|(b, _)| b.clone()));
+                chosen.extend(list);
+                continue;
+            };
+            log!("{job}: onto {barcode}, from file {} of {}", run.done_files, run.report.total_files);
+            let r = match self.with_volume_or_skip(&barcode, ui, skippable, |v| run.onto(self, v, ui)) {
+                Ok(Some(e)) => Ok(e),
+                Ok(None) => {
+                    log!("{job}: {barcode} wasn't put in: skipped");
+                    continue;
+                }
+                // Cancel when such a tape was asked for stops the backup
+                Err(Error::NotInLibrary(b)) if skippable && b.eq_ignore_ascii_case(&barcode) => return Err(Error::Cancelled),
                 Err(e) => Err(e),
             };
+            run.used.push(barcode.clone());
             log!(
                 "{job}: {barcode} ended: {}",
                 match &r {
@@ -1505,6 +1634,9 @@ impl Archive {
             match r {
                 Ok(Ended::Done | Ended::Full) => {}
                 Ok(Ended::Cancelled) | Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // the library's trouble, not the tape's: no other tape would
+                // do better
+                Err(e @ Error::NoRoom { .. }) => return Err(e),
                 Err(e) => {
                     // a tape that failed: on with another, if the person wants
                     run.report.failed_tapes.push((barcode.clone(), e.to_string()));
@@ -1532,11 +1664,12 @@ impl Archive {
     ///   may be skipped: [`Self::onto_tapes`]);
     /// - an LTFS volume with room for the next file (and without the
     ///   backup's folder from another backup), added to;
-    /// - in a library or drive only: a blank tape (known to hold no LTFS),
-    ///   formatted once the person confirms ([`Ui::confirm_format`]);
     /// - in a library or drive only: a tape whose files may be erased (it is
     ///   overwritable, its retention has run out), formatted once the person
     ///   confirms ([`Ui::confirm_overwrite`]).
+    ///
+    /// Blank tapes and tapes never read aren't in it: the person chooses
+    /// them ([`Self::new_tapes`]).
     ///
     /// `None`: the pool has no tape left; Cancel at a question stops the
     /// backup. A tape that can't be formatted is noted as failed and the
@@ -1558,10 +1691,6 @@ impl Archive {
                     PoolUse::Append
                 } else if !t.in_library() {
                     continue;
-                } else if run.rescanned && t.imported.is_none() {
-                    PoolUse::Unknown
-                } else if !t.is_ltfs() && t.imported.is_some() {
-                    PoolUse::Blank
                 } else if t.is_ltfs() && t.files > 0 && fits && t.may_overwrite(now).is_ok() {
                     PoolUse::Reuse
                 } else {
@@ -1579,53 +1708,22 @@ impl Archive {
         for (_, kind, t) in picks {
             let b = t.barcode.clone();
             seen.push(b.clone());
-            // never read: what is on it?
-            let (kind, t) = if kind == PoolUse::Unknown {
-                log!("{job}: from the pool: {b} wasn't read yet: reading it");
-                match self.import(&b, ui) {
-                    Ok(_) => {}
-                    Err(Error::Cancelled) => return Err(Error::Cancelled),
-                    Err(e) => {
-                        log!("{job}: from the pool: {b} can't be read: {e}");
-                        continue;
-                    }
-                }
-                let Some(t) = self.catalog.lock().unwrap().tape(&b)? else { continue };
-                let kind = {
-                    let cat = self.catalog.lock().unwrap();
-                    if run.takes(&cat, &t)? {
-                        PoolUse::Append
-                    } else if !t.is_ltfs() {
-                        PoolUse::Blank
-                    } else if t.files > 0 && t.may_overwrite(now).is_ok() {
-                        PoolUse::Reuse
-                    } else {
-                        log!("{job}: from the pool: {b} holds {} files that may not be erased, or no room: not used", t.files);
-                        continue;
-                    }
-                };
-                (kind, t)
-            } else {
-                (kind, t)
-            };
             let answer = match kind {
                 PoolUse::Append => {
                     log!("{job}: from the pool: {b}, {} files, {} free", t.files, lto_scsi::log::or_unknown(t.remaining.map(lto_scsi::log::bytes)));
                     return Ok(Some(b));
                 }
-                PoolUse::Blank => ui.confirm_format(&b),
                 PoolUse::Reuse => ui.confirm_overwrite(&t),
-                PoolUse::Unknown => unreachable!("read above"),
             };
             log!("{job}: from the pool: {b} ({kind:?}, {} files): asked to format it: {answer:?}", t.files);
             match answer {
                 Answer::Retry => {}
-                Answer::Skip | Answer::Rescan => continue,
+                Answer::Skip => continue,
                 Answer::Cancel => return Err(Error::Cancelled),
             }
-            match self.format_checked(&b, &b, ui, kind == PoolUse::Blank) {
+            match self.format_checked(&b, &b, ui, false) {
                 Ok(_) => return Ok(Some(b)),
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e @ (Error::Cancelled | Error::NoRoom { .. })) => return Err(e),
                 Err(e) => {
                     log!("{job}: from the pool: {b} couldn't be formatted: {e}");
                     run.report.failed_tapes.push((b, e.to_string()));
@@ -1635,158 +1733,149 @@ impl Archive {
         Ok(None)
     }
 
-    /// A new tape for a backup whose tapes are full: asked for, looked for
-    /// in the mail slots and standalone drives (one not in `seen`), and
-    /// checked: an empty LTFS volume is used; a tape with files is
-    /// formatted when its settings let it be overwritten and the person
-    /// confirms, else refused; a blank one (or one without LTFS) formatted
-    /// if the person confirms; one set not to take new files refused.
-    /// `None`: the person stopped the backup.
-    fn new_backup_tape(&self, run: &mut Run, seen: &mut Vec<String>, ui: &dyn Ui) -> Result<Option<String>> {
+    /// The tapes in the libraries and drives for a backup whose tapes are
+    /// full, and whether each can be chosen, as the catalog has them.
+    fn offers(&self, run: &Run, site: &Site, busy: bool) -> Result<Offers> {
+        let now = Time::now();
+        let cat = self.catalog.lock().unwrap();
+        let mut tapes = Vec::new();
+        for t in cat.tapes()? {
+            if !t.in_library() || t.barcode.to_uppercase().starts_with("CLN") {
+                continue;
+            }
+            let is = |b: &String| b.eq_ignore_ascii_case(&t.barcode);
+            let no = |why| Fit::No(why);
+            let fit = if run.report.failed_tapes.iter().any(|(b, _)| is(b)) {
+                no(WhyNot::Failed)
+            } else if run.used.iter().any(is) {
+                no(WhyNot::Full)
+            } else if let Some(why) = closed(site, &t) {
+                no(why)
+            } else if !t.is_ltfs() {
+                Fit::Unformatted
+            } else if t.files == 0 {
+                Fit::Ready
+            } else if t.may_overwrite(now).is_err() {
+                no(WhyNot::HasFiles)
+            } else if t.remaining.is_none_or(|r| r < run.need()) {
+                no(WhyNot::Full)
+            } else if run.takes(&cat, &t)? {
+                Fit::Ready
+            } else {
+                no(WhyNot::SameFolder)
+            };
+            tapes.push(OfferedTape { sure: self.sure_of(&t), fit, tape: t });
+        }
+        Ok(Offers { tapes, busy, places: site.places() })
+    }
+
+    /// [`Self::offers`], the libraries and drives looked at first.
+    /// `rescan`: every barcode scanned again (a magazine changed that the
+    /// library didn't notice).
+    fn look(&self, run: &Run, site: &Site, rescan: bool, ui: &dyn Ui) -> Result<Offers> {
+        if rescan {
+            log!("{}: the libraries are scanned again, at the person's word", run.opts.job());
+            let r = self.rescan(ui);
+            ui.step(Step::NewTape);
+            r?;
+        }
+        let busy = match site.refresh(false, &|d| self.identify(d, None)) {
+            Ok(()) => site.settling(),
+            // its door open, or scanning a magazine just put in
+            Err(e) if e.sense().is_some_and(|s| s.key == lto_scsi::sense::key::NOT_READY) => true,
+            Err(e) => return Err(e.into()),
+        };
+        self.record_locations(site)?;
+        self.offers(run, site, busy)
+    }
+
+    /// Tapes for a backup whose tapes are full, chosen by the person from
+    /// all those in the libraries and drives: each with whether it is to be
+    /// formatted, in barcode order. Each choice is checked again, whatever
+    /// was shown: one that can't be used is left out, and said when tapes
+    /// are asked for again. `None`: the person stopped the backup.
+    fn new_tapes(&self, run: &mut Run, ui: &dyn Ui) -> Result<Option<Vec<(String, bool)>>> {
         let job = run.opts.job();
         let left = run.report.total_bytes.saturating_sub(run.done_bytes);
-        // the last tape put in that wasn't taken: (barcode, closed by its settings)
-        let mut problem: Option<(String, bool)> = None;
-        let mut nothing_new = false;
-        let mut rescan_found_nothing = false;
+        let site = self.site()?;
         loop {
-            let site = self.site()?;
-            let places = site.places();
-            let p = match (&problem, nothing_new, rescan_found_nothing) {
-                (Some((b, true)), _, _) => Some(NewTapeProblem::Closed(b)),
-                (Some((b, false)), _, _) => Some(NewTapeProblem::HasData(b)),
-                (None, _, true) => Some(NewTapeProblem::NothingAfterRescan),
-                (None, true, _) => Some(NewTapeProblem::NothingNew),
-                (None, false, false) => None,
+            ui.step(Step::NewTape);
+            let refused = std::mem::take(&mut run.refused);
+            let look = |rescan: bool| self.look(run, &site, rescan, ui);
+            let answer = ui.new_tapes(&NewTapes { left, refused: &refused, look: &look });
+            log!("{job}: asked for tapes ({} left to write): {answer:?}", lto_scsi::log::bytes(left));
+            let (tapes, format) = match answer {
+                TapesAnswer::Use { tapes, format } if !tapes.is_empty() => (tapes, format),
+                _ => return Ok(None),
             };
-            let answer = ui.new_tape(left, &places, p);
-            problem = None;
-            nothing_new = false;
-            rescan_found_nothing = false;
-            match answer {
-                Answer::Retry => {}
-                // a magazine of fresh tapes: every tape in the libraries is
-                // looked at again, those never read too
-                Answer::Rescan => {
-                    log!("{job}: the libraries are scanned again, at the person's word");
-                    self.rescan(ui)?;
-                    run.rescanned = true;
-                    match self.pool_tape(run, seen, ui)? {
-                        Some(b) => return Ok(Some(b)),
-                        None => {
-                            log!("{job}: after the rescan no tape in the libraries can take the backup");
-                            rescan_found_nothing = true;
-                            continue;
-                        }
-                    }
-                }
-                Answer::Skip | Answer::Cancel => return Ok(None),
+            if ui.cancelled() {
+                return Ok(None);
             }
-            let Some(b) = self.look_for_new_tape(&site, seen, ui)? else {
-                nothing_new = true;
-                continue;
-            };
-            seen.push(b.clone());
-            let known = self.catalog.lock().unwrap().tape(&b)?;
-            match &known {
-                Some(t) => log!(
-                    "{job}: new tape {b}: in the catalog volume {}, generation {}, {} files",
-                    if t.uuid.is_empty() { "(none)" } else { t.uuid.as_str() },
-                    t.generation,
-                    t.files
-                ),
-                None => log!("{job}: new tape {b}: not in the catalog"),
+            let wanted: BTreeSet<String> = tapes.iter().map(|b| b.trim().to_uppercase()).collect();
+            let offers = self.offers(run, &site, false)?;
+            let mut out = Vec::new();
+            for b in wanted {
+                let fit = offers.tapes.iter().find(|o| o.tape.barcode.eq_ignore_ascii_case(&b)).map_or(Fit::No(WhyNot::Gone), |o| o.fit);
+                match fit {
+                    Fit::Ready => out.push((b, false)),
+                    Fit::Unformatted if format => out.push((b, true)),
+                    Fit::Unformatted => run.refuse(&b, WhyNot::NotConfirmed),
+                    Fit::No(why) => run.refuse(&b, why),
+                }
             }
-            if known.as_ref().is_some_and(|t| !t.appendable) {
-                log!("{job}: new tape {b}: not appendable (its settings): refused");
-                problem = Some((b, true));
-                continue;
-            }
-            let files = match known.filter(|t| t.is_ltfs()) {
-                // files on it in the catalog: refused without loading it
-                Some(t) if t.files > 0 => Some(t.files),
-                // empty in the catalog, or not LTFS there: what is really
-                // on it? (the catalog may be behind the tape)
-                _ => match self.label(&b, ui)? {
-                    Some(_) => Some(self.import(&b, ui)?.map(|ix| ix.totals().0).unwrap_or(0)),
-                    None => None,
-                },
-            };
-            log!("{job}: new tape {b}: {}", files.map_or_else(|| "no LTFS volume on it".to_owned(), |n| format!("{n} files on it")));
-            // files on it, room for more: added to, as a tape of the pool
-            let takes = {
-                let cat = self.catalog.lock().unwrap();
-                match (files, cat.tape(&b)?) {
-                    (Some(n), Some(t)) if n > 0 => run.takes(&cat, &t)?,
-                    _ => false,
-                }
-            };
-            match files {
-                Some(0) => return Ok(Some(b)),
-                Some(_) if takes => {
-                    log!("{job}: new tape {b}: appendable, with room: added to");
-                    return Ok(Some(b));
-                }
-                // files on it: erased only when its settings let it be,
-                // once the person confirms
-                Some(_) => {
-                    let erasable = self.catalog.lock().unwrap().tape(&b)?.filter(|t| t.may_overwrite(Time::now()).is_ok());
-                    let answer = erasable.as_ref().map(|t| ui.confirm_overwrite(t));
-                    log!(
-                        "{job}: new tape {b}: {}",
-                        match answer {
-                            Some(a) => format!("overwritable; asked to erase it: {a:?}"),
-                            None => "its files may not be erased (its settings): refused".into(),
-                        }
-                    );
-                    match answer {
-                        Some(Answer::Retry) => {
-                            self.format_checked(&b, &b, ui, false)?;
-                            return Ok(Some(b));
-                        }
-                        Some(Answer::Cancel) => return Ok(None),
-                        Some(Answer::Skip | Answer::Rescan) | None => problem = Some((b, false)),
-                    }
-                }
-                None => match ui.confirm_format(&b) {
-                    Answer::Retry => {
-                        self.format_checked(&b, &b, ui, true)?;
-                        return Ok(Some(b));
-                    }
-                    Answer::Skip | Answer::Rescan => {}
-                    Answer::Cancel => return Ok(None),
-                },
+            if !out.is_empty() {
+                return Ok(Some(out));
             }
         }
     }
 
-    /// A tape in a mail slot or standalone drive that isn't in `seen` (nor
-    /// a cleaning cartridge), looked for every few seconds for up to
-    /// [`RETRY_WAIT`] (longer while a library still reads its mail slot).
-    fn look_for_new_tape(&self, site: &Site, seen: &[String], ui: &dyn Ui) -> Result<Option<String>> {
-        let start = Instant::now();
-        loop {
-            let busy = match site.refresh(false, &|d| self.identify(d, None)) {
-                Ok(()) => false,
-                Err(e) if e.sense().is_some_and(|s| s.key == lto_scsi::sense::key::NOT_READY) => true,
-                Err(e) => return Err(e.into()),
-            };
-            let _ = self.record_locations(site);
-            let new = site.offered().into_iter().find(|b| !b.to_uppercase().starts_with("CLN") && !seen.iter().any(|s| s.eq_ignore_ascii_case(b)));
-            if new.is_some() {
-                return Ok(new);
+    /// The turn of a tape the person chose has come: whether the backup goes
+    /// onto it. One to be formatted is read first: blank, it is formatted
+    /// (the person confirmed it when choosing); an empty LTFS volume is used
+    /// as it is; one with files is left alone.
+    fn prepare_chosen(&self, run: &mut Run, barcode: &str, format: bool, ui: &dyn Ui) -> Result<bool> {
+        let job = run.opts.job();
+        if !format {
+            // its settings may have been changed since it was chosen
+            let open = self.catalog.lock().unwrap().tape(barcode)?.is_some_and(|t| t.appendable);
+            if !open {
+                run.refuse(barcode, WhyNot::NotAppendable);
             }
-            let waited = start.elapsed();
-            if waited >= SETTLE_LIMIT || (waited >= RETRY_WAIT && !busy && !site.settling()) {
-                return Ok(None);
+            return Ok(open);
+        }
+        let site = self.site()?;
+        let read = match self.acquire(&site, barcode, ui, true, false) {
+            Ok(Some(lease)) => {
+                drop(lease);
+                self.import(barcode, ui)
             }
-            ui.step(Step::NewTape);
-            let pause = Instant::now();
-            while pause.elapsed() < SETTLE_PAUSE {
-                if ui.cancelled() {
-                    return Err(Error::Cancelled);
+            Ok(None) => {
+                run.refuse(barcode, WhyNot::Gone);
+                return Ok(false);
+            }
+            Err(Error::NotInLibrary(_)) => return Err(Error::Cancelled),
+            Err(e) => Err(e),
+        };
+        let done = match read {
+            Ok(Some(ix)) => {
+                let files = ix.totals().0;
+                log!("{job}: {barcode} holds an LTFS volume with {files} files: {}", if files == 0 { "used as it is" } else { "not erased, not used" });
+                if files > 0 {
+                    run.refuse(barcode, WhyNot::HasFiles);
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                return Ok(files == 0);
+            }
+            Ok(None) => self.format_checked(barcode, barcode, ui, true).map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(()) => Ok(true),
+            Err(e @ (Error::Cancelled | Error::NoRoom { .. })) => Err(e),
+            Err(e) => {
+                log!("{job}: {barcode} can't be used: {e}");
+                run.report.failed_tapes.push((barcode.to_owned(), e.to_string()));
+                run.refuse(barcode, WhyNot::Failed);
+                Ok(false)
             }
         }
     }

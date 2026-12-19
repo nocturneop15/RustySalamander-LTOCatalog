@@ -662,15 +662,34 @@ fn backed_up(a: &Archive, tapes: &[&str], set: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The offers for tapes, once the libraries say `barcode` is there.
+fn offers_with(ask: &NewTapes, barcode: &str) -> Offers {
+    for _ in 0..100 {
+        let o = (ask.look)(false).unwrap();
+        if o.tapes.iter().any(|t| t.tape.barcode == barcode) {
+            return o;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{barcode} never showed up");
+}
+
+/// How `barcode` is offered.
+fn fit(o: &Offers, barcode: &str) -> Fit {
+    o.tapes.iter().find(|t| t.tape.barcode == barcode).unwrap_or_else(|| panic!("{barcode} isn't listed")).fit
+}
+
+fn choose(tapes: &[&str], format: bool) -> TapesAnswer {
+    TapesAnswer::Use { tapes: tapes.iter().map(|b| b.to_string()).collect(), format }
+}
+
 /// Answers a backup's questions: new tapes are put into the mail slot from
-/// `carts` (a refused one taken out first), a blank one is formatted or not
-/// as `format` says; Cancel once `cancel_after` files are done.
+/// `carts` and chosen, formatting confirmed; Cancel once `cancel_after`
+/// files are done.
 struct BackupUi {
     sim: SimLibrary,
     carts: Mutex<Vec<lto_sim::Cart>>,
-    problems: Mutex<Vec<String>>,
-    format: Answer,
-    formatted: Mutex<Vec<String>>,
+    chosen: Mutex<Vec<String>>,
     cancel_after: Option<u64>,
     cancelled: std::sync::atomic::AtomicBool,
 }
@@ -680,9 +699,7 @@ impl BackupUi {
         BackupUi {
             sim: sim.clone(),
             carts: Mutex::new(carts.into_iter().rev().collect()),
-            problems: Mutex::new(Vec::new()),
-            format: Answer::Retry,
-            formatted: Mutex::new(Vec::new()),
+            chosen: Mutex::new(Vec::new()),
             cancel_after: None,
             cancelled: std::sync::atomic::AtomicBool::new(false),
         }
@@ -703,27 +720,13 @@ impl Ui for BackupUi {
     fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
         Answer::Cancel
     }
-    fn new_tape(&self, _: u64, _: &Places, problem: Option<NewTapeProblem>) -> Answer {
-        self.problems.lock().unwrap().push(format!("{problem:?}"));
-        // a tape refused: taken out of the mail slot again
-        if let Some(NewTapeProblem::HasData(b)) = problem {
-            self.sim.remove(b).unwrap();
-        }
-        let mut carts = self.carts.lock().unwrap();
-        match carts.pop() {
-            Some(c) => {
-                // the mail slot still holds a tape: Retry with that one
-                if let Err(c) = self.sim.insert(c) {
-                    carts.push(c);
-                }
-                Answer::Retry
-            }
-            None => Answer::Cancel,
-        }
-    }
-    fn confirm_format(&self, barcode: &str) -> Answer {
-        self.formatted.lock().unwrap().push(barcode.to_owned());
-        self.format
+    fn new_tapes(&self, ask: &NewTapes) -> TapesAnswer {
+        let Some(c) = self.carts.lock().unwrap().pop() else { return TapesAnswer::Stop };
+        let b = c.barcode.clone();
+        assert!(self.sim.insert(c).is_ok(), "the mail slot is free");
+        assert_eq!(fit(&offers_with(ask, &b), &b), Fit::Unformatted);
+        self.chosen.lock().unwrap().push(b.clone());
+        choose(&[&b], true)
     }
 }
 
@@ -747,7 +750,7 @@ fn a_backup_spans_tapes_and_asks_for_new_ones() {
     let order: Vec<&str> = r.tapes.iter().map(|t| t.barcode.as_str()).collect();
     assert_eq!(&order[..2], ["LTO001L5", "LTO002L5"], "ticked tapes in barcode order first");
     assert!(order.len() >= 3, "{order:?}");
-    assert_eq!(*ui.formatted.lock().unwrap(), ["NEW001L5"]);
+    assert_eq!(*ui.chosen.lock().unwrap(), ["NEW001L5"]);
     let got = backed_up(&a, &order, set);
     let names: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
     let want: Vec<String> = (0..12).map(|i| format!("sub\\f{i:02}.bin")).collect();
@@ -806,34 +809,6 @@ fn a_file_larger_than_a_tape_is_left_out() {
     assert_eq!(r.written().0, 1);
     assert!(archive_set(&big).unwrap(), "left set");
     let _ = fs::remove_dir_all(&src);
-}
-
-/// A new tape that holds files it can't take the backup beside (here: the
-/// backup's folder, from another backup) and that may not be erased is
-/// refused (and the question says so); a blank one is formatted only after
-/// the question.
-#[test]
-fn a_new_tape_with_data_is_refused() {
-    let (sim, a) = small_library();
-    // LTO002L5 takes no new files: not in the pool
-    a.catalog.lock().unwrap().set_policy("LTO002L5", lto_catalog::Policy { appendable: false, ..Default::default() }).unwrap();
-    // LTO003L5 holds a file in the backup's folder and lies in the mail slot
-    a.format("LTO003L5", "three", &NewTape).unwrap();
-    let t = std::env::temp_dir().join(format!("lto-backup-{}-data.txt", std::process::id()));
-    fs::write(&t, b"keep me").unwrap();
-    a.write("LTO003L5", &[(t.clone(), r"Backup R\refuse\keep.txt".into())], &NoUi, &mut |_, _| true).unwrap();
-    a.site().unwrap().eject("LTO003L5", &|| false).unwrap();
-    let src = backup_source("refuse", 6, 2 * 1024 * 1024);
-    let ui = BackupUi::new(&sim, vec![lto_sim::Cart::new("NEW009L5", 24 * 1024 * 1024)]);
-    // only LTO001L5 ticked: full after four files; the mail slot offers LTO003L5 first
-    let r = a.backup(&src, "Backup R\\refuse", &["LTO001L5".into()], BackupOptions { archive_only: false, clear_archive: false, ..Default::default() }, &ui).unwrap();
-    assert_eq!(r.written().0, 6, "{r:?}");
-    let problems = ui.problems.lock().unwrap().clone();
-    assert!(problems.iter().any(|p| p.contains("HasData(\"LTO003L5\")")), "{problems:?}");
-    assert_eq!(*ui.formatted.lock().unwrap(), ["NEW009L5"]);
-    assert!(!r.tapes.iter().any(|t| t.barcode == "LTO003L5"), "the tape with data wasn't written");
-    assert_eq!(a.catalog.lock().unwrap().tape("LTO003L5").unwrap().unwrap().files, 1);
-    let _ = (fs::remove_dir_all(&src), fs::remove_file(&t));
 }
 
 /// Cancel in the middle: the index of what was written is on the tape, and
@@ -1833,9 +1808,9 @@ impl Ui for PoolUi {
             None => Answer::Cancel,
         }
     }
-    fn new_tape(&self, _: u64, _: &Places, _: Option<NewTapeProblem>) -> Answer {
+    fn new_tapes(&self, _: &NewTapes) -> TapesAnswer {
         *self.new_tapes.lock().unwrap() += 1;
-        Answer::Cancel
+        TapesAnswer::Stop
     }
     fn confirm_overwrite(&self, tape: &Tape) -> Answer {
         self.overwritten.lock().unwrap().push(tape.barcode.clone());
@@ -2209,152 +2184,220 @@ fn the_pool_reuses_an_overwritable_tape_after_asking() {
     let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&old));
 }
 
-/// A new tape put into the mail slot with files on it is erased only when
-/// its settings let it be and the person says so; one that isn't
-/// appendable is refused.
-#[test]
-fn a_new_tape_with_files_is_erased_only_when_its_settings_let_it() {
-    use lto_catalog::Policy;
-    let (sim, a) = small_library();
-    a.format("LTO003L5", "three", &NewTape).unwrap();
-    let t = one_file("newdata");
-    // in the backup's folder (from another backup): it can't take the backup as it is
-    a.write("LTO003L5", &[(t.clone(), r"Backup M\newfiles".into())], &NoUi, &mut |_, _| true).unwrap();
-    a.catalog.lock().unwrap().set_policy("LTO003L5", Policy { overwritable: true, ..Policy::default() }).unwrap();
-    // only LTO001L5 is LTFS and appendable; LTO002L5 is closed
-    a.catalog.lock().unwrap().set_policy("LTO002L5", Policy { appendable: false, ..Policy::default() }).unwrap();
-    let three = to_shelf(&sim, &a, "LTO003L5");
-    let src = backup_source("newfiles", 6, 2 * 1024 * 1024);
-    struct Ui3 {
-        sim: SimLibrary,
-        cart: Mutex<Option<lto_sim::Cart>>,
-        overwritten: Mutex<Vec<String>>,
+/// Chooses tapes as `choose` says at each question (numbered from 0), and
+/// keeps the steps reported.
+struct ChooseUi<F: Fn(usize, &NewTapes) -> TapesAnswer> {
+    choose: F,
+    asked: std::sync::atomic::AtomicUsize,
+    steps: Mutex<Vec<String>>,
+}
+
+impl<F: Fn(usize, &NewTapes) -> TapesAnswer> ChooseUi<F> {
+    fn new(choose: F) -> Self {
+        ChooseUi { choose, asked: Default::default(), steps: Default::default() }
     }
-    impl Ui for Ui3 {
-        fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
+}
+
+impl<F: Fn(usize, &NewTapes) -> TapesAnswer> Ui for ChooseUi<F> {
+    fn step(&self, step: Step) {
+        self.steps.lock().unwrap().push(format!("{step:?}"));
+    }
+    fn missing_tape(&self, _: &str, _: Option<&Tape>, skip: bool, _: &Places) -> Answer {
+        if skip {
+            Answer::Skip
+        } else {
             Answer::Cancel
         }
-        fn new_tape(&self, _: u64, _: &Places, _: Option<NewTapeProblem>) -> Answer {
-            match self.cart.lock().unwrap().take() {
-                Some(c) => {
-                    self.sim.insert(c).unwrap();
-                    Answer::Retry
-                }
-                None => Answer::Cancel,
-            }
-        }
-        fn confirm_overwrite(&self, t: &Tape) -> Answer {
-            self.overwritten.lock().unwrap().push(t.barcode.clone());
-            Answer::Retry
-        }
     }
-    let ui = Ui3 { sim: sim.clone(), cart: Mutex::new(Some(three)), overwritten: Mutex::new(Vec::new()) };
-    let r = a.backup(&src, r"Backup M\newfiles", &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
-    assert!(!r.cancelled && r.error.is_none(), "{r:?}");
-    assert_eq!(*ui.overwritten.lock().unwrap(), ["LTO003L5"]);
-    assert_eq!(r.tapes.iter().map(|t| t.barcode.as_str()).collect::<Vec<_>>(), ["LTO001L5", "LTO003L5"]);
-    assert!(a.catalog.lock().unwrap().entry("LTO003L5", r"Backup M\newfiles\f.txt").unwrap().is_none(), "erased");
-    let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&t));
-}
-
-/// Answers a backup's new-tape questions: the first time, the library's
-/// tapes are swapped for a fresh set (every slot) and Rescan is pressed;
-/// then Stop. Blank tapes are formatted when asked.
-struct SwapUi {
-    sim: SimLibrary,
-    fresh: Mutex<Vec<lto_sim::Cart>>,
-    problems: Mutex<Vec<String>>,
-    formatted: Mutex<Vec<String>>,
-}
-
-impl Ui for SwapUi {
-    fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
-        Answer::Cancel
-    }
-    fn new_tape(&self, _: u64, places: &Places, problem: Option<NewTapeProblem>) -> Answer {
-        assert!(!places.libraries.is_empty());
-        self.problems.lock().unwrap().push(format!("{problem:?}"));
-        let fresh: Vec<lto_sim::Cart> = std::mem::take(&mut *self.fresh.lock().unwrap());
-        if fresh.is_empty() {
-            return Answer::Cancel;
-        }
-        // the magazine taken out: every tape in a slot goes, the fresh set comes
-        for b in ["LTO001L5", "LTO002L5", "LTO003L5", "LTO004L5", "LTO005L5", "LTO006L5"] {
-            let _ = self.sim.remove(b);
-        }
-        for c in fresh {
-            self.sim.put_slot(c).unwrap();
-        }
-        Answer::Rescan
-    }
-    fn confirm_format(&self, barcode: &str) -> Answer {
-        self.formatted.lock().unwrap().push(barcode.to_owned());
-        Answer::Retry
+    fn new_tapes(&self, ask: &NewTapes) -> TapesAnswer {
+        let n = self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(n < 10, "asked without end");
+        assert_eq!(self.steps.lock().unwrap().last().map(String::as_str), Some("NewTape"), "the waiting is said before the question");
+        (self.choose)(n, ask)
     }
 }
 
-/// The ticked tape full and nothing in the pool: the person swaps all the
-/// library's tapes for fresh ones and presses Rescan. The barcodes are
-/// scanned again, the fresh tapes (never read) are read, and a blank one is
-/// formatted after the question and used; the backup goes on there.
-#[test]
-fn a_rescan_takes_a_fresh_set_of_tapes() {
-    let (sim, a) = small_library();
+/// LTO002L5 takes nothing: once LTO001L5 is full, tapes are asked for.
+fn only_one_open(a: &Archive) {
     a.catalog.lock().unwrap().set_policy("LTO002L5", lto_catalog::Policy { appendable: false, ..Default::default() }).unwrap();
+}
+
+/// The whole magazine swapped for fresh tapes while the question is open:
+/// they show up by themselves, two are chosen with one confirmation, each
+/// is formatted when its turn comes, and one not needed isn't touched.
+#[test]
+fn a_fresh_magazine_is_offered_while_the_question_is_open() {
+    let (sim, a) = small_library();
+    only_one_open(&a);
     let cap = 24 * 1024 * 1024;
-    let ui = SwapUi {
-        sim: sim.clone(),
-        fresh: Mutex::new(vec![lto_sim::Cart::new("FRS001L5", cap), lto_sim::Cart::new("FRS002L5", cap)]),
-        problems: Mutex::new(Vec::new()),
-        formatted: Mutex::new(Vec::new()),
-    };
-    let src = backup_source("rescan", 8, 2 * 1024 * 1024);
-    let set = r"Backup F\rescan";
+    let ui = ChooseUi::new(|n, ask| {
+        assert_eq!(n, 0, "asked once");
+        let before = (ask.look)(false).unwrap();
+        assert_eq!(fit(&before, "LTO003L5"), Fit::Unformatted, "never read, offered without a rescan");
+        for b in ["LTO001L5", "LTO002L5", "LTO003L5", "LTO004L5", "LTO005L5", "LTO006L5"] {
+            let _ = sim.remove(b);
+        }
+        for b in ["FRS001L5", "FRS002L5", "FRS003L5"] {
+            sim.put_slot(lto_sim::Cart::new(b, cap)).unwrap();
+        }
+        let o = offers_with(ask, "FRS003L5");
+        assert!(!o.tapes.iter().any(|t| t.tape.barcode == "LTO003L5"), "the old magazine is gone");
+        choose(&["frs003l5", "FRS001L5", "FRS002L5"], true)
+    });
+    let src = backup_source("magazine", 12, 2 * 1024 * 1024);
+    let set = r"Backup F\magazine";
     let r = a.backup(&src, set, &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
     assert!(!r.cancelled && r.error.is_none(), "{r:?}");
     let order: Vec<&str> = r.tapes.iter().map(|t| t.barcode.as_str()).collect();
-    assert_eq!(order, ["LTO001L5", "FRS001L5"], "{r:?}");
-    assert_eq!(*ui.formatted.lock().unwrap(), ["FRS001L5"], "the blank fresh tape formatted after asking, the other left alone");
-    assert_eq!(*ui.problems.lock().unwrap(), ["None"], "asked once");
-    assert_eq!(backed_up(&a, &order, set).len(), 8);
+    assert_eq!(order, ["LTO001L5", "FRS001L5", "FRS002L5"], "{r:?}");
+    assert_eq!(backed_up(&a, &order, set).len(), 12);
     let cat = a.catalog.lock().unwrap();
-    assert!(!cat.tape("LTO003L5").unwrap().unwrap().in_library(), "the old set is out of the library");
-    assert!(cat.tape("FRS002L5").unwrap().unwrap().in_library());
+    assert!(!cat.tape("FRS003L5").unwrap().unwrap().is_ltfs(), "not needed: not formatted");
+    assert!(sim.cart("FRS003L5").unwrap().parts.iter().all(|p| p.is_empty()), "not written");
     drop(cat);
     let _ = fs::remove_dir_all(&src);
 }
 
-/// A rescan that finds no tape able to take the backup says so when it
-/// asks again.
+/// Each tape that can't be chosen is listed with the reason, and a choice
+/// of it all the same is refused and said at the next question; so is an
+/// unformatted one whose formatting wasn't confirmed, and one that isn't
+/// there.
 #[test]
-fn a_rescan_finding_nothing_says_so() {
-    let (sim, a) = small_library();
-    a.catalog.lock().unwrap().set_policy("LTO002L5", lto_catalog::Policy { appendable: false, ..Default::default() }).unwrap();
-    struct Once(Mutex<Vec<String>>);
-    impl Ui for Once {
-        fn missing_tape(&self, _: &str, _: Option<&Tape>, _: bool, _: &Places) -> Answer {
-            Answer::Cancel
-        }
-        fn new_tape(&self, _: u64, _: &Places, problem: Option<NewTapeProblem>) -> Answer {
-            let mut asked = self.0.lock().unwrap();
-            asked.push(format!("{problem:?}"));
-            if asked.len() == 1 {
-                Answer::Rescan
-            } else {
-                Answer::Cancel
-            }
-        }
-        // the four blank tapes LTO003L5… found by the rescan: kept
-        fn confirm_format(&self, _: &str) -> Answer {
-            Answer::Skip
-        }
+fn tapes_that_cannot_be_used_are_refused_even_when_chosen() {
+    use lto_catalog::{Condition, Policy};
+    let sim = SimLibrary::new(&Config { capacity: 24 * 1024 * 1024, ..Config::default() });
+    let a = Archive::new(Box::new(sim.clone()), Catalog::in_memory().unwrap(), "test");
+    for b in ["LTO001L5", "LTO002L5", "LTO003L5", "LTO004L5", "LTO005L5"] {
+        a.format(b, b, &NewTape).unwrap();
     }
-    let ui = Once(Mutex::new(Vec::new()));
-    let src = backup_source("rescan-none", 8, 2 * 1024 * 1024);
-    let r = a.backup(&src, r"Backup G\none", &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
+    let t = one_file("refused");
+    for b in ["OLD001L5", "DUP001L5", "DUP001L5", "BLK001L5", "CLN001L5"] {
+        sim.put_slot(lto_sim::Cart::new(b, 24 * 1024 * 1024)).unwrap();
+    }
+    a.inventory(false).unwrap();
+    let set = r"Backup R\refuse";
+    {
+        // LTO003L5: files that may not be erased, and the backup's folder;
+        // OLD001L5: the same, overwritable but still retained
+        a.write("LTO003L5", &[(t.clone(), r"Backup R\refuse".into())], &NoUi, &mut |_, _| true).unwrap();
+        a.format("OLD001L5", "old", &NewTape).unwrap();
+        a.write("OLD001L5", &[(t.clone(), r"Backup R\refuse".into())], &NoUi, &mut |_, _| true).unwrap();
+        let cat = a.catalog.lock().unwrap();
+        cat.set_policy("OLD001L5", Policy { overwritable: true, retention_days: 30, ..Policy::default() }).unwrap();
+        cat.set_policy("LTO002L5", Policy { appendable: false, ..Policy::default() }).unwrap();
+        cat.add_condition("LTO004L5", &[Condition::Read]).unwrap();
+    }
+    sim.with_cart("LTO005L5", |c| c.attrs.insert((0, lto_scsi::tape::attr::MEDIUM_TYPE), (0, vec![0x80]))).unwrap();
+    a.import("LTO005L5", &NoUi).unwrap();
+    let want = [
+        ("DUP001L5", WhyNot::Duplicate),
+        ("LTO001L5", WhyNot::Full),
+        ("LTO002L5", WhyNot::NotAppendable),
+        ("LTO003L5", WhyNot::HasFiles),
+        ("LTO004L5", WhyNot::Damaged),
+        ("LTO005L5", WhyNot::WriteProtected),
+        ("OLD001L5", WhyNot::HasFiles),
+    ];
+    let ui = ChooseUi::new(|n, ask| match n {
+        0 => {
+            assert!(ask.refused.is_empty());
+            let o = (ask.look)(false).unwrap();
+            for (b, why) in want {
+                assert_eq!(fit(&o, b), Fit::No(why), "{b}");
+            }
+            assert_eq!(fit(&o, "BLK001L5"), Fit::Unformatted);
+            assert!(!o.tapes.iter().any(|t| t.tape.barcode.starts_with("CLN")), "no cleaning cartridge");
+            let mut all: Vec<&str> = want.iter().map(|(b, _)| *b).collect();
+            all.extend(["BLK001L5", "NOWHERE1"]);
+            choose(&all, false)
+        }
+        _ => {
+            let mut expect: Vec<(String, WhyNot)> = want.iter().map(|(b, w)| (b.to_string(), *w)).collect();
+            expect.extend([("BLK001L5".into(), WhyNot::NotConfirmed), ("NOWHERE1".into(), WhyNot::Gone)]);
+            expect.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(ask.refused, expect);
+            TapesAnswer::Stop
+        }
+    });
+    let src = backup_source("refuse", 6, 2 * 1024 * 1024);
+    let r = a.backup(&src, set, &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
     assert!(r.cancelled, "{r:?}");
-    assert_eq!(*ui.0.lock().unwrap(), ["None", "Some(NothingAfterRescan)"]);
-    let _ = (sim, fs::remove_dir_all(&src));
+    assert_eq!(r.tapes.iter().map(|t| t.barcode.as_str()).collect::<Vec<_>>(), ["LTO001L5"]);
+    assert_eq!(ui.asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(sim.cart("BLK001L5").unwrap().parts.iter().all(|p| p.is_empty()), "nothing formatted unconfirmed");
+    let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&t));
+}
+
+/// Tapes the catalog never read, chosen and confirmed: an empty LTFS one
+/// is used as it is; one with files isn't erased nor written, and the next
+/// question says so. An overwritable one with room is added to, its files
+/// kept.
+#[test]
+fn an_unknown_tape_with_files_is_never_erased() {
+    let (sim, a) = small_library();
+    only_one_open(&a);
+    let t = one_file("unknown");
+    let other = Archive::new(Box::new(sim.clone()), Catalog::in_memory().unwrap(), "test");
+    for b in ["LTO003L5", "LTO004L5"] {
+        other.format(b, b, &NewTape).unwrap();
+    }
+    other.write("LTO003L5", &[(t.clone(), "precious".into())], &NoUi, &mut |_, _| true).unwrap();
+    other.site().unwrap().unload_all().unwrap();
+    drop(other);
+    // tapes were moved by another program
+    a.inventory(false).unwrap();
+    let before = sim.cart("LTO004L5").unwrap().parts;
+    let ui = ChooseUi::new(|n, ask| match n {
+        0 => {
+            let o = (ask.look)(false).unwrap();
+            assert_eq!((fit(&o, "LTO003L5"), fit(&o, "LTO004L5")), (Fit::Unformatted, Fit::Unformatted));
+            choose(&["LTO003L5", "LTO004L5"], true)
+        }
+        _ => {
+            assert_eq!(ask.refused, [("LTO003L5".to_string(), WhyNot::HasFiles)]);
+            let o = (ask.look)(false).unwrap();
+            assert_eq!(fit(&o, "LTO003L5"), Fit::No(WhyNot::HasFiles), "known now");
+            TapesAnswer::Stop
+        }
+    });
+    let src = backup_source("unknown", 12, 2 * 1024 * 1024);
+    let r = a.backup(&src, r"Backup U\unknown", &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
+    assert!(r.cancelled, "{r:?}");
+    assert_eq!(r.tapes.iter().map(|t| t.barcode.as_str()).collect::<Vec<_>>(), ["LTO001L5", "LTO004L5"]);
+    let now = sim.cart("LTO004L5").unwrap().parts;
+    assert_eq!(now[0][0..2], before[0][0..2], "its label is the one it had: not formatted again");
+    let mut g = Got::default();
+    a.read(&[r"LTO003L5\precious\f.txt".to_string()], &mut g, &NoUi).unwrap();
+    assert_eq!(g.files.len(), 1, "still there");
+    assert_eq!(a.catalog.lock().unwrap().tape("LTO003L5").unwrap().unwrap().files, 1, "nothing added");
+    let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&t));
+}
+
+/// A tape chosen and taken out before its turn is asked for, and may be
+/// skipped; the rescan of the question has the libraries scan.
+#[test]
+fn a_chosen_tape_taken_out_is_skipped() {
+    let (sim, a) = small_library();
+    only_one_open(&a);
+    let ui = ChooseUi::new(|n, ask| match n {
+        0 => {
+            let scans = sim.count(0x37);
+            let o = (ask.look)(true).unwrap();
+            assert!(sim.count(0x37) > scans, "scanned");
+            assert_eq!(fit(&o, "LTO003L5"), Fit::Unformatted);
+            sim.remove("LTO003L5").unwrap();
+            choose(&["LTO003L5"], true)
+        }
+        _ => {
+            assert_eq!(ask.refused, [("LTO003L5".to_string(), WhyNot::Gone)]);
+            TapesAnswer::Stop
+        }
+    });
+    let src = backup_source("taken-out", 8, 2 * 1024 * 1024);
+    let r = a.backup(&src, r"Backup G\out", &["LTO001L5".into()], BackupOptions::default(), &ui).unwrap();
+    assert!(r.cancelled && r.failed_tapes.is_empty(), "{r:?}");
+    assert_eq!(ui.asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let _ = fs::remove_dir_all(&src);
 }
 
 /// A WORM tape (its memory's MEDIUM TYPE says 80h) is never written:
@@ -2423,13 +2466,98 @@ fn ui_defaults_fail_closed() {
     for ui in [&Bare as &dyn Ui, &NoUi] {
         assert!(!ui.cancelled());
         assert_eq!(ui.missing_tape("LTO001L5", Some(&t), true, &Places::default()), Answer::Cancel);
-        assert_eq!(ui.new_tape(1, &Places::default(), None), Answer::Cancel);
-        assert_eq!(ui.confirm_format("LTO001L5"), Answer::Cancel);
+        assert_eq!(ui.new_tapes(&NewTapes { left: 1, refused: &[], look: &|_| Ok(Offers::default()) }), TapesAnswer::Stop);
         assert_eq!(ui.confirm_overwrite(&t), Answer::Skip);
         assert!(!ui.confirm_format_unidentified("LTO001L5", "Tape0", "blank"));
         assert!(!ui.confirm_start_over(&t, &found));
         assert!(!ui.confirm_delete(1, 1, 0));
         assert!(!ui.confirm_identity("LTO001L5", "Tape0", "LTO001"));
         assert_eq!(ui.tape_failed("LTO001L5", "error", 1), Answer::Cancel);
+    }
+}
+
+/// Unformatted tapes ticked when the backup starts: refused unless the
+/// person confirmed formatting them; then each is formatted when its turn
+/// comes, one that holds files is left alone and said, and one not needed
+/// isn't touched.
+#[test]
+fn unformatted_tapes_can_be_ticked_at_the_start() {
+    let (sim, a) = small_library();
+    only_one_open(&a);
+    let t = one_file("start-unknown");
+    let other = Archive::new(Box::new(sim.clone()), Catalog::in_memory().unwrap(), "test");
+    other.format("LTO003L5", "theirs", &NewTape).unwrap();
+    other.write("LTO003L5", &[(t.clone(), "precious".into())], &NoUi, &mut |_, _| true).unwrap();
+    other.site().unwrap().unload_all().unwrap();
+    drop(other);
+    a.inventory(false).unwrap();
+    let can: Vec<String> = a.unformatted().unwrap().into_iter().map(|t| t.barcode).collect();
+    assert!(["LTO003L5", "LTO004L5", "LTO005L5"].iter().all(|b| can.iter().any(|c| c == b)), "{can:?}");
+    assert!(!can.iter().any(|b| b == "LTO001L5" || b.starts_with("CLN")), "{can:?}");
+
+    let src = backup_source("start", 8, 2 * 1024 * 1024);
+    let ticked: Vec<String> = ["LTO005L5", "LTO004L5", "LTO003L5", "LTO001L5"].map(String::from).to_vec();
+    let untouched = sim.cart("LTO004L5").unwrap().parts;
+    let e = a.backup(&src, r"Backup S\no", &ticked, BackupOptions::default(), &NoUi).unwrap_err();
+    assert!(matches!(e, Error::NotLtfs(_)), "{e}");
+    assert!(sim.cart("LTO004L5").unwrap().parts == untouched);
+    assert_eq!(a.catalog.lock().unwrap().tape("LTO001L5").unwrap().unwrap().files, 0, "nothing written");
+
+    let spare = sim.cart("LTO005L5").unwrap().parts;
+    let format = BackupOptions { format: true, ..Default::default() };
+    let r = a.backup(&src, r"Backup S\start", &ticked, format, &NoUi).unwrap();
+    assert!(!r.cancelled && r.error.is_none(), "{r:?}");
+    assert_eq!(r.tapes.iter().map(|t| t.barcode.as_str()).collect::<Vec<_>>(), ["LTO001L5", "LTO004L5"]);
+    assert_eq!(r.not_used, [("LTO003L5".to_string(), WhyNot::HasFiles)]);
+    assert_eq!(backed_up(&a, &["LTO001L5", "LTO004L5"], r"Backup S\start").len(), 8);
+    assert!(sim.cart("LTO005L5").unwrap().parts == spare, "not needed: not touched");
+    let mut g = Got::default();
+    a.read(&[r"LTO003L5\precious\f.txt".to_string()], &mut g, &NoUi).unwrap();
+    assert_eq!(g.files.len(), 1, "still there");
+
+    // confirmed, but it can't be written, or isn't there: refused at once
+    a.catalog.lock().unwrap().add_condition("LTO005L5", &[lto_catalog::Condition::Alert(4)]).unwrap();
+    for b in ["LTO005L5", "NONE01L5"] {
+        let e = a.backup(&src, r"Backup S\bad", &[b.to_string()], format, &NoUi).unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{b}: {e}");
+    }
+    let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&t));
+}
+
+/// A magazine changed for blank tapes while old tapes were in the drives,
+/// so every slot is full: the backup puts the old tape into the mail slot
+/// and goes on over all the blank ones. With the mail slot full too it
+/// stops and says so; the tapes ticked aren't taken for failed.
+#[test]
+fn a_full_magazine_of_blank_tapes_is_used() {
+    for mail_full in [false, true] {
+        let blank = ["NEW001L5", "NEW002L5", "NEW003L5"];
+        let sim = SimLibrary::new(&Config { slots: 3, tapes: vec!["OLD001L5".into(), "OLD002L5".into()], capacity: 24 * 1024 * 1024, ..Config::default() });
+        let a = Archive::new(Box::new(sim.clone()), Catalog::in_memory().unwrap(), "test");
+        for b in ["OLD001L5", "OLD002L5"] {
+            a.format(b, b, &NewTape).unwrap();
+            a.catalog.lock().unwrap().set_policy(b, lto_catalog::Policy { appendable: false, ..Default::default() }).unwrap();
+        }
+        for b in blank {
+            assert!(sim.put_slot(lto_sim::Cart::new(b, 24 * 1024 * 1024)).is_ok());
+        }
+        if mail_full {
+            assert!(sim.insert(lto_sim::Cart::new("MAIL01L5", 24 * 1024 * 1024)).is_ok());
+        }
+        a.inventory(false).unwrap();
+        let src = backup_source("magazine", 12, 2 * 1024 * 1024);
+        let ticked = blank.map(String::from);
+        let r = a.backup(&src, r"Backup M\magazine", &ticked, BackupOptions { format: true, ..Default::default() }, &NoUi).unwrap();
+        assert!(r.failed_tapes.is_empty() && r.not_used.is_empty(), "{r:?}");
+        if mail_full {
+            assert!(r.error.as_deref().is_some_and(|e| e.contains("OLD001L5") && e.contains("mail slot")), "{r:?}");
+            assert!(r.tapes.is_empty());
+        } else {
+            assert!(!r.cancelled && r.error.is_none(), "{r:?}");
+            assert_eq!(r.tapes.iter().map(|t| t.barcode.as_str()).collect::<Vec<_>>(), blank);
+            assert_eq!(backed_up(&a, &blank, r"Backup M\magazine").len(), 12);
+            assert_eq!(a.catalog.lock().unwrap().tape("OLD001L5").unwrap().unwrap().location, "mail slot");
+        }
+        let _ = fs::remove_dir_all(&src);
     }
 }

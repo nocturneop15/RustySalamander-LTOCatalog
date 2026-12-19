@@ -4,13 +4,16 @@
 //! generation against the catalog's.
 
 pub mod place;
+mod schema;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ltfs::{Index, Node, Time};
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub use rusqlite::Error;
+pub use schema::{OpenError, Upgrade, VERSION as SCHEMA_VERSION};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -266,75 +269,7 @@ pub struct Entry {
 
 pub struct Catalog {
     db: Connection,
-}
-
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS tapes(
-    barcode TEXT PRIMARY KEY COLLATE NOCASE,
-    uuid TEXT NOT NULL DEFAULT '',
-    name TEXT NOT NULL DEFAULT '',
-    generation INTEGER NOT NULL DEFAULT 0,
-    updated INTEGER, updated_ns INTEGER,
-    capacity INTEGER, remaining INTEGER,
-    files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
-    write_protected INTEGER NOT NULL DEFAULT 0,
-    location TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    seen INTEGER, imported INTEGER
-);
-CREATE TABLE IF NOT EXISTS entries(
-    tape TEXT NOT NULL COLLATE NOCASE,
-    parent TEXT NOT NULL COLLATE NOCASE,
-    name TEXT NOT NULL COLLATE NOCASE,
-    dir INTEGER NOT NULL,
-    size INTEGER NOT NULL,
-    mtime INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
-    readonly INTEGER NOT NULL,
-    PRIMARY KEY(tape, parent, name)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-INSERT OR IGNORE INTO meta VALUES('schema', '1');
-";
-
-/// Columns added since the first catalogs, added to those.
-/// Each missing one is added on its own (a catalog left half upgraded, by
-/// a version that added several at once, gets the rest), all in one
-/// transaction: a failure leaves the catalog as it was.
-fn upgrade(db: &Connection) -> Result<()> {
-    // a tape's settings: appendable, not overwritable, no retention, as
-    // every tape was before there were settings (Format then erased tapes
-    // with files: now only once they are made overwritable)
-    const COLUMNS: [(&str, &str, &str); 8] = [
-        ("condition", "TEXT NOT NULL DEFAULT ''", ""),
-        ("condition_time", "INTEGER", ""),
-        ("appendable", "INTEGER NOT NULL DEFAULT 1", ""),
-        ("overwritable", "INTEGER NOT NULL DEFAULT 0", ""),
-        ("retention_days", "INTEGER NOT NULL DEFAULT 0", ""),
-        ("confirmed", "INTEGER", ""),
-        // data written: as far as the catalog knows, its last index with files
-        ("data_written", "INTEGER", "UPDATE tapes SET data_written = COALESCE(updated, imported) WHERE files > 0"),
-        ("policy_set", "INTEGER", ""),
-    ];
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let r = (|| -> Result<()> {
-        let cols: Vec<String> = db.prepare("SELECT name FROM pragma_table_info('tapes')")?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
-        for (name, kind, fill) in COLUMNS {
-            if !cols.iter().any(|c| c == name) {
-                db.execute_batch(&format!("ALTER TABLE tapes ADD COLUMN {name} {kind};"))?;
-                if !fill.is_empty() {
-                    db.execute_batch(fill)?;
-                }
-            }
-        }
-        Ok(())
-    })();
-    match r {
-        Ok(()) => db.execute_batch("COMMIT"),
-        Err(e) => {
-            let _ = db.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    upgraded: Option<Upgrade>,
 }
 
 fn time(secs: Option<i64>, ns: Option<i64>) -> Option<Time> {
@@ -377,8 +312,12 @@ impl Catalog {
     /// rollback journal, every change written through. A catalog in use
     /// from several computers at once belongs on none of them: keep it
     /// local, and copies on the share.
-    pub fn open(path: &Path) -> Result<Catalog> {
-        let db = Connection::open(path)?;
+    ///
+    /// A catalog of an older version is upgraded, after a copy of it was
+    /// made next to it ([`Catalog::upgraded`]); one of a newer version, or
+    /// a file that is no catalog, is refused and not changed.
+    pub fn open(path: &Path) -> std::result::Result<Catalog, OpenError> {
+        let (db, upgraded) = schema::open(path)?;
         if on_network(path) {
             db.pragma_update(None, "journal_mode", "DELETE")?;
             db.pragma_update(None, "synchronous", "FULL")?;
@@ -386,18 +325,24 @@ impl Catalog {
             db.pragma_update(None, "journal_mode", "WAL")?;
             db.pragma_update(None, "synchronous", "NORMAL")?;
         }
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
-        db.execute_batch(SCHEMA)?;
-        upgrade(&db)?;
-        Ok(Catalog { db })
+        Ok(Catalog { db, upgraded })
     }
 
     /// A catalog in memory (tests).
     pub fn in_memory() -> Result<Catalog> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch(SCHEMA)?;
-        upgrade(&db)?;
-        Ok(Catalog { db })
+        schema::create(&db, schema::STEPS)?;
+        Ok(Catalog { db, upgraded: None })
+    }
+
+    /// The upgrade made when it was opened now.
+    pub fn upgraded(&self) -> Option<&Upgrade> {
+        self.upgraded.as_ref()
+    }
+
+    /// The last upgrade it ever had.
+    pub fn last_upgrade(&self) -> Result<Option<Upgrade>> {
+        schema::last_upgrade(&self.db)
     }
 
     fn tape_row(r: &rusqlite::Row) -> rusqlite::Result<Tape> {
@@ -750,6 +695,126 @@ impl Catalog {
     }
 }
 
+/// Everything in a folder of a job, whichever tapes it is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobTree {
+    /// Its folders (paths from the job's name).
+    pub dirs: Vec<(String, Time)>,
+    /// Its files, each once, with the tape it is to be read from.
+    pub files: Vec<Found>,
+}
+
+/// Which of two copies of an item is shown and read: the newest; of the
+/// same time the larger, then one on a tape nothing is known against, then
+/// one on a tape in a library or drive.
+type Rank = (i64, u32, u64, bool, bool);
+
+fn rank(e: &Entry, t: &Tape) -> Rank {
+    (e.modified.secs, e.modified.nanos, e.size, t.condition.is_empty(), t.in_library())
+}
+
+/// Names are the same whatever their (ASCII) case, as in the database.
+fn key(s: &str) -> String {
+    s.to_ascii_lowercase()
+}
+
+/// Put `e`, on `t`, among the items merged so far; a folder wins over a
+/// file of the same name.
+fn merge(all: &mut BTreeMap<String, (Entry, Rank)>, e: Entry, t: &Tape) {
+    let r = rank(&e, t);
+    let better = all.get(&key(&e.name)).is_none_or(|(o, or)| (o.dir, *or) < (e.dir, r));
+    if better {
+        all.insert(key(&e.name), (e, r));
+    }
+}
+
+/// The jobs: every backup and archive writes into a top folder of its own,
+/// on each tape it needs, so the top folders of one name, on any tapes,
+/// are one job.
+impl Catalog {
+    /// Every job: its name, and when it was last written.
+    pub fn jobs(&self) -> Result<Vec<Entry>> {
+        let mut all = BTreeMap::new();
+        for t in self.tapes()? {
+            for e in self.children(&t.barcode, "")?.unwrap_or_default().into_iter().filter(|e| e.dir) {
+                merge(&mut all, e, &t);
+            }
+        }
+        Ok(all.into_values().map(|(e, _)| e).collect())
+    }
+
+    /// The items in a folder of a job (`path` from the job's name; empty:
+    /// the jobs), from every tape it is on; `None` when it isn't a folder.
+    pub fn job_children(&self, path: &str) -> Result<Option<Vec<Entry>>> {
+        if ltfs::index::split(path).is_empty() {
+            return self.jobs().map(Some);
+        }
+        let mut found = false;
+        let mut all = BTreeMap::new();
+        for t in self.tapes()? {
+            let Some(items) = self.children(&t.barcode, path)? else { continue };
+            found = true;
+            for e in items {
+                merge(&mut all, e, &t);
+            }
+        }
+        Ok(found.then(|| all.into_values().map(|(e, _)| e).collect()))
+    }
+
+    /// The file or folder `path` of a job with everything in it (empty:
+    /// every job); `None` when no tape has it.
+    pub fn job_tree(&self, path: &str) -> Result<Option<JobTree>> {
+        let p = ltfs::index::split(path).join("\\");
+        if p.is_empty() {
+            let mut all = JobTree::default();
+            for j in self.jobs()? {
+                let t = self.job_tree(&j.name)?.unwrap_or_default();
+                all.dirs.extend(t.dirs);
+                all.files.extend(t.files);
+            }
+            return Ok(Some(all));
+        }
+        let like = format!("{}\\%", p.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
+        let mut st =
+            self.db.prepare_cached("SELECT name, dir, size, mtime, mtime_ns, readonly, parent FROM entries WHERE tape = ?1 AND (parent = ?2 OR parent LIKE ?3 ESCAPE '!')")?;
+        let mut dirs: BTreeMap<String, (String, Time)> = BTreeMap::new();
+        let mut files: BTreeMap<String, (Found, Rank)> = BTreeMap::new();
+        for t in self.tapes()? {
+            let Some(top) = self.entry(&t.barcode, &p)? else { continue };
+            // a file right in a tape's root belongs to no job
+            if !top.dir && !p.contains('\\') {
+                continue;
+            }
+            let mut items = Vec::new();
+            if top.dir {
+                for r in st.query_map(params![t.barcode, p, like], |r| Ok((r.get::<_, String>(6)?, entry_row(r)?)))? {
+                    let (parent, e) = r?;
+                    items.push((format!("{parent}\\{}", e.name), e));
+                }
+            }
+            items.push((p.clone(), top));
+            for (path, e) in items {
+                let k = key(&path);
+                if e.dir {
+                    let at = dirs.entry(k).or_insert_with(|| (path, e.modified));
+                    at.1 = at.1.max(e.modified);
+                    continue;
+                }
+                let r = rank(&e, &t);
+                if files.get(&k).is_none_or(|(_, o)| *o < r) {
+                    files.insert(k, (Found { tape: t.barcode.clone(), path, entry: e }, r));
+                }
+            }
+        }
+        if dirs.is_empty() && files.is_empty() {
+            return Ok(None);
+        }
+        // a folder wins over a file of the same name, as in the listing
+        files.retain(|k, _| !dirs.contains_key(k));
+        Ok(Some(JobTree { dirs: dirs.into_values().collect(), files: files.into_values().map(|(f, _)| f).collect() }))
+    }
+}
+
 fn entry_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
         name: r.get(0)?,
@@ -888,23 +953,13 @@ mod tests {
         let _ = std::fs::remove_file(&db_file);
         {
             let db = Connection::open(&db_file).unwrap();
-            db.execute_batch(SCHEMA).unwrap();
+            db.execute_batch(schema::FIRST).unwrap();
             db.execute("INSERT INTO tapes(barcode) VALUES('OLD001L5')", []).unwrap();
         }
         let mut c = Catalog::open(&db_file).unwrap();
         let old = c.tape("OLD001L5").unwrap().unwrap();
         assert_eq!(old.policy(), Policy::default());
         assert_eq!((old.appendable, old.overwritable, old.retention_days), (true, false, 0));
-
-        // a catalog left half upgraded (an older version added three
-        // columns at once and stopped after the first): the rest are added
-        {
-            let db = Connection::open(&db_file).unwrap();
-            db.execute_batch("ALTER TABLE tapes DROP COLUMN overwritable; ALTER TABLE tapes DROP COLUMN retention_days;").unwrap();
-        }
-        drop(c);
-        let mut c = Catalog::open(&db_file).unwrap();
-        assert_eq!(c.tape("OLD001L5").unwrap().unwrap().policy(), Policy::default());
 
         let mut ix = Index::new("uuid-p", "t", "Vol");
         let written = Time { secs: 1_000_000, nanos: 0 };
@@ -975,7 +1030,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         {
             let db = Connection::open(&file).unwrap();
-            db.execute_batch(SCHEMA).unwrap();
+            db.execute_batch(schema::FIRST).unwrap();
             db.execute("INSERT INTO tapes(barcode, note) VALUES('OLD001L5', 'vault')", []).unwrap();
         }
         let c = Catalog::open(&file).unwrap();
@@ -996,5 +1051,53 @@ mod tests {
         assert_eq!(Condition::parse("future:1"), None);
         drop(c);
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// A job is the top folder of its name on every tape: its files merged,
+    /// the newest of two copies, of the same copy the one at hand; files
+    /// right on a tape are no job.
+    #[test]
+    fn jobs_are_merged_from_their_tapes() {
+        let mut c = Catalog::in_memory().unwrap();
+        let at = |secs| Time { secs, nanos: 0 };
+        let mut put = |tape: &str, files: &[(&str, u64, i64)]| {
+            let mut ix = Index::new(&format!("uuid-{tape}"), "test", "");
+            for (p, length, t) in files {
+                let (dir, name) = p.rsplit_once('\\').unwrap_or(("", p));
+                ix.make_dirs(dir, at(1)).unwrap();
+                let f = File {
+                    name: name.into(),
+                    length: *length,
+                    readonly: false,
+                    open_for_write: false,
+                    times: Times::all(at(*t)),
+                    uid: ix.next_uid(),
+                    xattrs: Vec::new(),
+                    extents: Vec::new(),
+                    symlink: None,
+                    extra: Vec::new(),
+                };
+                ix.put(dir, Node::File(f), at(1)).unwrap();
+            }
+            c.import(tape, &ix, None, None, false).unwrap();
+        };
+        put("AAA001L5", &[(r"Backup 1\docs\a.txt", 1, 10), (r"Backup 1\docs\same.txt", 5, 10), (r"Backup 1\docs\old.txt", 5, 10), ("loose.txt", 1, 1)]);
+        put("AAA002L5", &[(r"Backup 1\docs\b_%.txt", 2, 10), (r"Backup 1\docs\same.txt", 5, 10), (r"Backup 1\docs\old.txt", 6, 20), (r"Other\x.txt", 1, 1)]);
+        c.set_locations(&[("AAA002L5".into(), "slot 1".into())]).unwrap();
+        let names = |v: Vec<Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(c.jobs().unwrap()), ["Backup 1", "Other"]);
+        assert_eq!(names(c.job_children("backup 1").unwrap().unwrap()), ["docs"]);
+        let docs = c.job_children(r"Backup 1\docs").unwrap().unwrap();
+        assert_eq!(docs.iter().find(|e| e.name == "old.txt").unwrap().size, 6, "the newest");
+        assert_eq!(names(docs), ["a.txt", "b_%.txt", "old.txt", "same.txt"]);
+        assert!(c.job_children(r"Backup 1\nothing").unwrap().is_none() && c.job_children("loose.txt").unwrap().is_none());
+        let tree = c.job_tree("Backup 1").unwrap().unwrap();
+        assert_eq!(tree.dirs.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["Backup 1", r"Backup 1\docs"]);
+        let from: Vec<(&str, &str)> = tree.files.iter().map(|f| (f.entry.name.as_str(), f.tape.as_str())).collect();
+        assert_eq!(from, [("a.txt", "AAA001L5"), ("b_%.txt", "AAA002L5"), ("old.txt", "AAA002L5"), ("same.txt", "AAA002L5")]);
+        let one = c.job_tree(r"Backup 1\docs\a.txt").unwrap().unwrap();
+        assert_eq!((one.files.len(), one.dirs.len()), (1, 0));
+        assert!(c.job_tree("loose.txt").unwrap().is_none() && c.job_tree("Backup 2").unwrap().is_none());
+        assert_eq!(c.job_tree("").unwrap().unwrap().files.len(), 5);
     }
 }

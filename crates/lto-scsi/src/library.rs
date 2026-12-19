@@ -27,6 +27,10 @@ pub enum LoadError {
     NotInLibrary(String),
     /// The caller gave up waiting.
     Cancelled,
+    /// A drive has to be emptied, but every slot and the mail slot are full
+    /// (or the robot can't reach the mail slot): the tape `tape` stays in
+    /// the drive `drive`.
+    NoRoom { tape: String, drive: String },
     /// The library failed.
     Scsi(Error),
 }
@@ -36,9 +40,15 @@ impl std::fmt::Display for LoadError {
         match self {
             LoadError::NotInLibrary(b) => write!(f, "tape {b} is not in the library"),
             LoadError::Cancelled => write!(f, "cancelled"),
+            LoadError::NoRoom { tape, drive } => write!(f, "{}", no_room_text(tape, drive)),
             LoadError::Scsi(e) => write!(f, "{e}"),
         }
     }
+}
+
+/// What [`LoadError::NoRoom`] says.
+pub fn no_room_text(tape: &str, drive: &str) -> String {
+    format!("tape {tape} in drive {drive} can't be put away: every slot of the library is full, and its mail slot is full or its door is open. Take a tape out of the mail slot (or a magazine), then start again")
 }
 
 impl From<Error> for LoadError {
@@ -252,11 +262,6 @@ impl Library {
         self.changer.lock().unwrap().inv.mail_slots.iter().any(|e| e.full && (e.barcode.is_none() || !e.accessible))
     }
 
-    /// The barcodes of the tapes in the mail slots that the robot can reach.
-    pub fn in_mail_slots(&self) -> Vec<String> {
-        self.changer.lock().unwrap().inv.mail_slots.iter().filter(|e| e.full && e.accessible).filter_map(|e| e.barcode.clone()).collect()
-    }
-
     /// Whether the tape is in the library where the robot can reach it.
     pub fn reachable(&self, barcode: &str) -> bool {
         self.changer.lock().unwrap().inv.find(barcode).is_some_and(|e| e.accessible)
@@ -328,13 +333,37 @@ impl Library {
         }
     }
 
-    /// Unload the tape of a drive held by the caller and put it back: into
-    /// the slot it came from if that is free, else the first free slot.
-    fn unload_locked(&self, cell: &DriveCell, g: &mut DriveState) -> Result<(), Error> {
-        g.drive.unload()?;
+    /// Unload the tape of a drive held by the caller and put it away: into
+    /// the slot it came from if that is free, else the first free slot, else
+    /// a free mail slot (the slots are all full once a magazine was changed
+    /// while a tape was in a drive). Where it goes is found first: with no
+    /// room the tape stays loaded.
+    fn unload_locked(&self, cell: &DriveCell, g: &mut DriveState) -> Result<(), LoadError> {
+        let room = |inv: &Inventory| {
+            let home = inv.at(cell.element).and_then(|e| e.source).filter(|&s| inv.at(s).is_some_and(|e| e.kind == Kind::Slot && !e.full));
+            let mail = || inv.mail_slots.iter().find(|e| !e.full && e.accessible).map(|e| e.address);
+            home.or_else(|| inv.free_slot()).or_else(mail)
+        };
         let mut c = self.changer.lock().unwrap();
-        let home = c.inv.at(cell.element).and_then(|e| e.source).filter(|&s| c.inv.at(s).is_some_and(|e| e.kind == Kind::Slot && !e.full));
-        let to = home.or_else(|| c.inv.free_slot()).ok_or_else(|| Error::Protocol("the library has no free slot to put a tape back into".into()))?;
+        let mut to = room(&c.inv);
+        if to.is_none() {
+            // a slot may have been emptied since it was last looked at
+            c.inv = c.changer.inventory()?;
+            if c.inv.at(cell.element).is_some_and(|e| !e.full) {
+                *cell.tape.lock().unwrap() = None;
+                return Ok(());
+            }
+            to = room(&c.inv);
+        }
+        let tape = cell.tape().unwrap_or_default();
+        let Some(to) = to else {
+            crate::log!("{}: tape {tape} in {} can't be put away: no free slot or mail slot", self.changer_name, cell.name);
+            return Err(LoadError::NoRoom { tape, drive: cell.name.clone() });
+        };
+        if c.inv.at(to).is_some_and(|e| e.kind == Kind::MailSlot) {
+            crate::log!("{}: no slot is free: tape {tape} goes from {} into the mail slot", self.changer_name, cell.name);
+        }
+        g.drive.unload()?;
         let transport = c.inv.transports[0].address;
         c.changer.move_medium(transport, cell.element, to)?;
         c.inv.moved(cell.element, to);
@@ -342,8 +371,9 @@ impl Library {
         Ok(())
     }
 
-    /// Put every tape in the drives back into the slots (waits for jobs).
-    pub fn unload_all(&self) -> Result<(), Error> {
+    /// Put every tape in the drives back into the slots (waits for jobs);
+    /// with every slot full, into the mail slot.
+    pub fn unload_all(&self) -> Result<(), LoadError> {
         for cell in &self.drives {
             let mut g = cell.state.lock().unwrap();
             if cell.tape().is_some() {

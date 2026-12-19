@@ -11,6 +11,7 @@
 mod ask;
 mod backupwin;
 mod report;
+mod tapeswin;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -23,9 +24,9 @@ use std::time::{Duration, Instant};
 
 use ltfs::names::{from_windows, safe_relative, to_windows};
 use ltfs::Time;
-use lto_archive::{Answer, Archive, IndexWarning, InterimIndex, NewTapeProblem, OnTape, ReadSink, Step, Ui, VerifyReport};
+use lto_archive::{Answer, Archive, Fit, IndexWarning, InterimIndex, NewTapes, Offers, OnTape, ReadSink, Step, TapesAnswer, Ui, VerifyReport, WhyNot};
 use lto_catalog::place::{self, Settings};
-use lto_catalog::{Catalog, Condition, Policy, Protection, Tape};
+use lto_catalog::{Catalog, Condition, OpenError, Policy, Protection, Tape, Upgrade};
 use lto_catalog::{Find, Found};
 use lto_scsi::library::Devices;
 use lto_scsi::log;
@@ -111,7 +112,7 @@ fn step_text(step: Step) -> String {
             "{barcode}: backing up, {n} of {total} files, {done} of {all}, average {speed}/s…",
             &[("barcode", &tape), ("n", &files.0), ("total", &files.1), ("done", &size_text(bytes.0)), ("all", &size_text(bytes.1)), ("speed", &size_text(s))],
         ),
-        Step::NewTape => tr("waiting for a new tape in the mail slot…"),
+        Step::NewTape => tr("waiting for you to choose new tapes…"),
         Step::Rescanning => tr("scanning the libraries' barcodes again…"),
         Step::Deleting { files } => trf("deleting the files found the same on the tapes, {n} of {total}…", &[("n", &files.0), ("total", &files.1)]),
         Step::Verifying { tape, files, bytes, speed: Some(s) } => trf(
@@ -292,12 +293,45 @@ fn logged_input(input: &Values) -> String {
 /// the catalog, never a tape or a library ([`FolderPlugin::alongside`]).
 const ALONGSIDE: [&str; 3] = ["open", "search", "search_do"];
 
+/// Why the catalog can't be opened, for people.
+fn open_error_text(e: &OpenError) -> String {
+    match e {
+        OpenError::Newer { found, known } => trf(
+            "it was written by a newer version of this plugin (its schema is {found}, this version knows up to {known}). Update the plugin. The catalog wasn't changed.",
+            &[("found", found), ("known", known)],
+        ),
+        OpenError::NoVersion => tr("its schema version can't be read. The catalog wasn't changed."),
+        OpenError::NotCatalog => tr("the file isn't a tape catalog. It wasn't changed."),
+        OpenError::Copy { file, error } => {
+            trf("it has to be upgraded, but the copy made first, {copy}, failed: {error}. The catalog wasn't changed.", &[("copy", &file.display()), ("error", error)])
+        }
+        OpenError::Upgrade { from, to, error } => {
+            trf("its upgrade from schema {from} to {to} failed: {error}. The catalog is as it was.", &[("from", from), ("to", to), ("error", error)])
+        }
+        OpenError::Sqlite(e) => e.to_string(),
+    }
+}
+
+/// An upgrade of the catalog `file`, for people.
+fn upgrade_text(file: &Path, u: &Upgrade) -> String {
+    trf(
+        "The catalog was upgraded from schema {from} to {to}. A copy from before the upgrade: {copy}",
+        &[("from", &u.from), ("to", &u.to), ("copy", &file.with_file_name(&u.copy).display())],
+    )
+}
+
 fn open_archive(data: &Path, s: &Settings) -> Result<Archive, String> {
     let path = s.catalog_path(data);
     if let Some(d) = path.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let cat = Catalog::open(&path).map_err(|e| trf("The catalog {file} can't be opened: {error}", &[("file", &path.display()), ("error", &e)]))?;
+    let cat = Catalog::open(&path).map_err(|e| {
+        log!("the catalog \"{}\" can't be opened: {e}", path.display());
+        trf("The catalog {file} can't be opened: {error}", &[("file", &path.display()), ("error", &open_error_text(&e))])
+    })?;
+    if let Some(u) = cat.upgraded() {
+        log!("the catalog \"{}\" was upgraded from schema {} to {}; a copy from before: \"{}\"", path.display(), u.from, u.to, u.copy);
+    }
     let a = Archive::new(devices(data, s)?, cat, &ltfs::creator());
     a.set_read_ahead(s.read_ahead_mb() << 20);
     Ok(a)
@@ -431,6 +465,67 @@ impl LtoCatalog {
         self.archive.lock().unwrap().clone()
     }
 
+    /// What copying `items` (paths in the panel) out of the catalog reads:
+    /// a job's files each from the tape that has it.
+    fn copy_out(a: &Archive, items: &[String]) -> io::Result<Vec<CopyOut>> {
+        let cat = a.catalog.lock().unwrap();
+        let err = |e: lto_catalog::Error| io::Error::other(e.to_string());
+        let mut out: Vec<CopyOut> = Vec::new();
+        let mut add = |new: CopyOut| match out.iter_mut().find(|c| c.prefix == new.prefix && c.job == new.job) {
+            Some(c) => {
+                c.paths.extend(new.paths);
+                c.dirs.extend(new.dirs);
+                c.bytes += new.bytes;
+            }
+            None => out.push(new),
+        };
+        for i in items {
+            // the top itself: both views
+            let views = match view(i) {
+                View::Root => vec![view(&tr(BY_TAPE)), view(&tr(BY_JOB))],
+                v => vec![v],
+            };
+            for v in views {
+                match v {
+                    View::Root => {}
+                    View::Tape { prefix, inner } => {
+                        let paths = match inner.is_empty() {
+                            true => cat.tapes().map_err(err)?.into_iter().filter(|t| t.is_ltfs()).map(|t| t.barcode).collect(),
+                            false => vec![to_ltfs(&inner)],
+                        };
+                        for p in paths {
+                            let (b, path) = lto_archive::split_tape(&p);
+                            let bytes = cat.files_under(&b, &path).map(|v| v.iter().map(|(_, s)| s).sum()).unwrap_or(0);
+                            let dirs = if path.is_empty() { vec![(join_inner(&prefix, &b), Time::now())] } else { Vec::new() };
+                            add(CopyOut { prefix: prefix.clone(), job: false, paths: vec![p], dirs, bytes });
+                        }
+                    }
+                    View::Job { prefix, path } => {
+                        let Some(tree) = cat.job_tree(&path).map_err(err)? else {
+                            return Err(io_err(lto_archive::Error::Missing(vec![join_inner(&prefix, &path)])));
+                        };
+                        let dirs = tree.dirs.into_iter().map(|(d, t)| (join_inner(&prefix, &d), t)).collect();
+                        let bytes = tree.files.iter().map(|f| f.entry.size).sum();
+                        let paths = tree.files.into_iter().map(|f| join_inner(&f.tape, &f.path)).collect();
+                        add(CopyOut { prefix, job: true, paths, dirs, bytes });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read `copies` into `sink`; a tape in no library or drive is asked for.
+    fn read_out(a: &Archive, copies: &[CopyOut], sink: &mut dyn ReadSink, ui: &dyn Ui) -> lto_archive::Result<()> {
+        for c in copies {
+            for (d, t) in &c.dirs {
+                sink.dir(d, *t)?;
+            }
+            a.read(&c.paths, &mut InView { sink: &mut *sink, prefix: &c.prefix, job: c.job }, ui)?;
+        }
+        Ok(())
+    }
+
     /// Ask for a missing tape, saying where it can be put.
     fn ask_tape(&self, barcode: &str, tape: Option<&Tape>, skip: bool, places: &Places) -> Answer {
         if let Some(a) = &self.asker {
@@ -463,49 +558,29 @@ impl LtoCatalog {
         }
     }
 
-    /// A backup's tapes are full: ask for a new one.
-    fn ask_new_tape(&self, left: u64, places: &Places, problem: Option<NewTapeProblem>) -> Answer {
-        let left = size_text(left);
-        let text = if places.libraries.is_empty() {
-            trf("The tapes are full; {size} is still to back up. Insert a new tape into a drive, then press Continue.", &[("size", &left)])
-        } else {
-            trf(
-                "The tapes are full; {size} is still to back up. Put a new tape into the mail slot ({libraries}), then press Continue.",
-                &[("size", &left), ("libraries", &places.libraries.join(", "))],
-            )
+    /// A backup's tapes are full: have the person choose others, from every
+    /// tape in the libraries and drives.
+    fn ask_new_tapes(&self, ask: &NewTapes, cancelled: &dyn Fn() -> bool) -> TapesAnswer {
+        // what was shown last stays when the devices can't be read
+        let last: RefCell<Vec<tapeswin::Row>> = RefCell::new(Vec::new());
+        let read = |rescan: bool| match (ask.look)(rescan) {
+            Ok(o) => {
+                let shown = shown_tapes(&o);
+                *last.borrow_mut() = shown.rows.clone();
+                shown
+            }
+            Err(e) => tapeswin::Shown { rows: last.borrow().clone(), notes: vec![io_err(e).to_string()] },
         };
-        let mut detail = Vec::new();
-        match problem {
-            Some(NewTapeProblem::NothingNew) => detail.push(tr("No new tape showed up.")),
-            Some(NewTapeProblem::HasData(b)) => detail.push(trf(
-                "Tape {barcode} has files on it that may not be erased, so it isn't used. Take it out and put in another one, or make it overwritable in its Tape settings.",
-                &[("barcode", &b)],
-            )),
-            Some(NewTapeProblem::Closed(b)) => detail
-                .push(trf("Tape {barcode} is set not to take new files (Tape settings: Appendable), so it isn't used. Take it out and put in another one.", &[("barcode", &b)])),
-            Some(NewTapeProblem::NothingAfterRescan) => detail.push(tr("The libraries were scanned again, but none of their tapes can take the backup.")),
-            None => {}
-        }
-        detail.push(tr("A blank tape is formatted after you confirm; a tape with files only when it is overwritable and its retention has run out, after you confirm."));
+        let q = tapeswin::Question {
+            title: tr("Back up to tapes"),
+            text: trf("The tapes are full; {size} is still to back up. Tick the tapes to go on with; they are used in barcode order.", &[("size", &size_text(ask.left))]),
+            refused: ask.refused.iter().map(|(b, w)| trf("Tape {barcode} wasn't used: {reason}.", &[("barcode", b), ("reason", &why_not_text(*w))])).collect(),
+            first: read(false),
+        };
         let look = self.look.lock().unwrap().clone();
-        // a library's magazines changed for fresh tapes: scan them again
-        let mut buttons = vec![tr("Continue")];
-        if !places.libraries.is_empty() {
-            detail.push(tr("Changed a magazine (or all the tapes)? Rescan the libraries reads every barcode again and uses the fresh tapes: an empty one at once, a blank one after you confirm."));
-            buttons.push(tr("Rescan the libraries"));
-        }
-        buttons.push(tr("Stop the backup"));
-        let stop = buttons.len() - 1;
-        match ask::ask(&self.asks, look, tr("Back up to tapes"), text, detail.join("\n"), buttons, 0, stop) {
-            Some(0) => Answer::Retry,
-            Some(1) if stop == 2 => Answer::Rescan,
-            _ => Answer::Cancel,
-        }
+        tapeswin::ask(&self.asks, look, q, &read, cancelled).unwrap_or(TapesAnswer::Stop)
     }
 
-    /// The new tape for a backup isn't an LTFS volume: format it? Enter
-    /// takes the safe answer, another tape.
-    /// A backup's tape failed: go on with another one?
     /// An archive's files were read back from the tapes: delete those
     /// found the same from disk? Keep is the default.
     fn ask_delete(&self, files: u64, bytes: u64, not_same: u64) -> bool {
@@ -665,16 +740,6 @@ impl LtoCatalog {
             _ => Answer::Cancel,
         }
     }
-
-    fn ask_format(&self, barcode: &str) -> Answer {
-        let text = trf("Tape {barcode} isn't an LTFS volume: it is blank, or in another format. Format it for this backup? Anything on it is erased.", &[("barcode", &barcode)]);
-        let look = self.look.lock().unwrap().clone();
-        match ask::ask(&self.asks, look, tr("Back up to tapes"), text, String::new(), vec![tr("Format and use it"), tr("Use another tape"), tr("Stop the backup")], 1, 2) {
-            Some(0) => Answer::Retry,
-            Some(1) => Answer::Skip,
-            _ => Answer::Cancel,
-        }
-    }
 }
 
 /// What a standalone drive holds, for people.
@@ -767,21 +832,9 @@ impl Ui for JobUi<'_> {
     fn step(&self, step: Step) {
         self.plugin.say(step_text(step));
     }
-    fn new_tape(&self, left: u64, places: &Places, problem: Option<NewTapeProblem>) -> Answer {
-        let a = self.plugin.ask_new_tape(left, places, problem);
-        let why = match problem {
-            None => "the tapes are full".to_owned(),
-            Some(NewTapeProblem::NothingNew) => "no new tape showed up".to_owned(),
-            Some(NewTapeProblem::HasData(b)) => format!("{b} holds files that may not be erased"),
-            Some(NewTapeProblem::Closed(b)) => format!("{b} isn't appendable"),
-            Some(NewTapeProblem::NothingAfterRescan) => "the rescan found no tape that can take the backup".to_owned(),
-        };
-        log!("asked for a new tape ({why}; {} left to write): {a:?}", lto_scsi::log::bytes(left));
-        a
-    }
-    fn confirm_format(&self, barcode: &str) -> Answer {
-        let a = self.plugin.ask_format(barcode);
-        log!("asked whether to format {barcode}: {a:?}");
+    fn new_tapes(&self, ask: &NewTapes) -> TapesAnswer {
+        let a = self.plugin.ask_new_tapes(ask, &|| self.cancelled());
+        log!("asked for new tapes ({} left to write; not used before: {:?}): {a:?}", lto_scsi::log::bytes(ask.left), ask.refused);
         a
     }
     fn confirm_overwrite(&self, tape: &Tape) -> Answer {
@@ -844,6 +897,100 @@ fn to_inner(path: &str) -> String {
     ltfs::index::split(path).into_iter().enumerate().map(|(i, p)| if i == 0 { p.to_owned() } else { to_windows(p) }).collect::<Vec<_>>().join("\\")
 }
 
+/// The catalog's two views, its folders at the top (translated; the
+/// English names work too).
+const BY_TAPE: &str = n_("By tape");
+const BY_JOB: &str = n_("By job");
+
+/// What a path in the catalog is. `prefix` is the view's folder as the path
+/// has it: what is copied out keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum View {
+    /// The top: the two views.
+    Root,
+    /// Tapes: `inner` starts with the barcode (empty: the list of tapes).
+    /// Without a prefix: a path from before there were views.
+    Tape { prefix: String, inner: String },
+    /// Jobs: `path` (LTFS names) starts with the job's name (empty: the
+    /// list of jobs).
+    Job { prefix: String, path: String },
+}
+
+fn view(inner: &str) -> View {
+    let parts = ltfs::index::split(inner);
+    let Some(first) = parts.first() else { return View::Root };
+    let is = |name: &str| first.eq_ignore_ascii_case(name) || first.to_lowercase() == tr(name).to_lowercase();
+    let prefix = (*first).to_owned();
+    if is(BY_TAPE) {
+        View::Tape { prefix, inner: parts[1..].join("\\") }
+    } else if is(BY_JOB) {
+        View::Job { prefix, path: parts[1..].iter().map(|p| from_windows(p)).collect::<Vec<_>>().join("\\") }
+    } else {
+        View::Tape { prefix: String::new(), inner: parts.join("\\") }
+    }
+}
+
+/// The tape and the path on it that `inner` stands for, for a change: only
+/// tapes are changed, a job is several tapes' files. `no_tape`: what to say
+/// when it is no item of a tape.
+fn on_tape(inner: &str, no_tape: &str) -> io::Result<(String, String)> {
+    match view(inner) {
+        View::Tape { inner, .. } => {
+            let (b, p) = lto_archive::split_tape(&to_ltfs(&inner));
+            if p.is_empty() {
+                return Err(refused(no_tape));
+            }
+            Ok((b, p))
+        }
+        View::Job { .. } => Err(refused(n_("Jobs are only for browsing and copying out. To change what is on a tape, open it under By tape."))),
+        View::Root => Err(refused(no_tape)),
+    }
+}
+
+/// What a copy out of the catalog reads, of one view.
+struct CopyOut {
+    prefix: String,
+    /// Of jobs: the barcode isn't in the paths copied out.
+    job: bool,
+    /// What to read: paths starting with the barcode.
+    paths: Vec<String>,
+    /// Folders to make, as copied out (a job's files are read one by one).
+    dirs: Vec<(String, Time)>,
+    bytes: u64,
+}
+
+/// Gives what is read from tapes to `sink` under the paths of the view it
+/// was asked for in.
+struct InView<'a> {
+    sink: &'a mut dyn ReadSink,
+    prefix: &'a str,
+    job: bool,
+}
+
+impl InView<'_> {
+    fn path(&self, path: &str) -> String {
+        let p = if self.job { path.split_once('\\').map_or("", |(_, p)| p) } else { path };
+        join_inner(self.prefix, p)
+    }
+}
+
+impl ReadSink for InView<'_> {
+    fn dir(&mut self, path: &str, t: Time) -> io::Result<()> {
+        let p = self.path(path);
+        self.sink.dir(&p, t)
+    }
+    fn begin(&mut self, path: &str, size: u64, modified: Time) -> io::Result<bool> {
+        let p = self.path(path);
+        self.sink.begin(&p, size, modified)
+    }
+    fn write(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.sink.write(data)
+    }
+    fn end(&mut self) -> io::Result<()> {
+        self.sink.end()
+    }
+}
+
 fn is_ours(file: &Path) -> bool {
     mount_of(file).is_some_and(|(s, a, _)| s == SCHEME && a == AUTHORITY)
 }
@@ -859,6 +1006,7 @@ fn io_err(e: lto_archive::Error) -> io::Error {
     use lto_archive::Error as E;
     let (kind, msg) = match e {
         E::Cancelled => return io::Error::new(K::Interrupted, tr("Cancelled.")),
+        E::NoRoom { tape, drive } => (K::Other, trf("Tape {barcode} in drive {drive} can't be put away: every slot of the library is full, and its mail slot is full or its door is open. Take a tape out of the mail slot (or a magazine), then start again.", &[("barcode", &tape), ("drive", &drive)])),
         E::NotInLibrary(b) => (K::NotFound, trf("Tape {barcode} is in no library or tape drive.", &[("barcode", &b)])),
         E::NotInCatalog(b) => (K::NotFound, trf("Tape {barcode} is not in the catalog yet. Import it first: Plugins → Import tapes….", &[("barcode", &b)])),
         E::NotLtfs(b) => (K::InvalidData, trf("Tape {barcode} isn't formatted for LTFS. Format it first: Plugins → Format a tape….", &[("barcode", &b)])),
@@ -1029,6 +1177,8 @@ fn chosen_tapes(values: &Values) -> Vec<String> {
     for p in paths {
         if let Some((s, a, inner)) = mount_of(Path::new(&p)) {
             if s == SCHEME && a == AUTHORITY {
+                // a job is on several tapes: none of them is chosen
+                let View::Tape { inner, .. } = view(&inner) else { continue };
                 if let Some(b) = ltfs::index::split(&inner).first() {
                     let b = b.to_uppercase();
                     if !out.contains(&b) {
@@ -1130,6 +1280,52 @@ fn tape_label(t: &Tape) -> String {
     label
 }
 
+/// Why a tape can't be used for a backup whose tapes are full, for people.
+fn why_not_text(w: WhyNot) -> String {
+    match w {
+        WhyNot::HasFiles => tr("it holds files that may not be erased"),
+        WhyNot::Full => tr("it is full"),
+        WhyNot::SameFolder => tr("it already holds this backup's folder, from another backup"),
+        WhyNot::NotAppendable => tr("it is set not to take new files"),
+        WhyNot::WriteProtected => tr("it is write-protected"),
+        WhyNot::Damaged => tr("it is damaged"),
+        WhyNot::Duplicate => tr("more than one cartridge carries its barcode"),
+        WhyNot::Failed => tr("it failed in this backup"),
+        WhyNot::Gone => tr("it is in no library or drive"),
+        WhyNot::NotConfirmed => tr("formatting it wasn't confirmed"),
+    }
+}
+
+/// The tapes offered for a backup whose tapes are full, as the window
+/// shows them.
+fn shown_tapes(o: &Offers) -> tapeswin::Shown {
+    let rows = o
+        .tapes
+        .iter()
+        .map(|t| {
+            let mut label = tape_label(&t.tape);
+            let more = match t.fit {
+                Fit::Ready => String::new(),
+                Fit::Unformatted => tr("to be formatted"),
+                Fit::No(w) => trf("can't be used: {reason}", &[("reason", &why_not_text(w))]),
+            };
+            if !more.is_empty() {
+                label.push_str("  ·  ");
+                label.push_str(&more);
+            }
+            tapeswin::Row { barcode: t.tape.barcode.clone(), label, sure: t.sure, usable: !matches!(t.fit, Fit::No(_)), format: t.fit == Fit::Unformatted }
+        })
+        .collect();
+    let mut notes = Vec::new();
+    if o.busy {
+        notes.push(tr("A library is still reading its tapes: more may show up."));
+    }
+    for (d, _) in o.places.drives.iter().filter(|(_, h)| *h == Holds::Unknown) {
+        notes.push(trf("Drive {drive} holds a tape that can't be identified: no barcode in its memory, and its volume isn't in the catalog.", &[("drive", d)]));
+    }
+    tapeswin::Shown { rows, notes }
+}
+
 /// A date, for people: `2026-12-02`.
 fn date_text(t: Time) -> String {
     t.format()[..10].to_owned()
@@ -1176,7 +1372,7 @@ fn size_text(b: u64) -> String {
 
 /// What happens when a backup's ticked tapes are full (the dialog and the
 /// form say it).
-pub(crate) const POOL_TEXT: &str = n_("When the ticked tapes are full, the backup goes on with appendable tapes with room (one outside the libraries is asked for), then with blank tapes and tapes that may be erased (overwritable, or past their retention), erased after you confirm; then a new tape is asked for. A file larger than a whole tape is left out. Without the date, a later backup of the same name goes into the same folder and replaces its files of the same name.");
+pub(crate) const POOL_TEXT: &str = n_("When the ticked tapes are full, the backup goes on with appendable tapes with room (one outside the libraries is asked for), then with tapes that may be erased (overwritable, or past their retention), erased after you confirm; then you choose from all the tapes in the libraries and drives. A file larger than a whole tape is left out. Without the date, a later backup of the same name goes into the same folder and replaces its files of the same name.");
 
 /// Barcodes typed in a field, separated by commas or spaces.
 fn barcodes_in(text: &str) -> Vec<String> {
@@ -1388,19 +1584,23 @@ impl LtoCatalog {
         match a.inventory(false) {
             Ok(_) => {
                 let tapes = a.catalog.lock().unwrap().tapes().map_err(|e| io::Error::other(e.to_string()))?;
-                let usable: Vec<&Tape> = tapes.iter().filter(|t| t.in_library() && t.is_ltfs() && t.appendable && !is_cleaning(&t.barcode)).collect();
+                let blank = a.unformatted().map_err(io_err)?;
+                let to_format = |t: &Tape| blank.iter().any(|b| b.barcode == t.barcode);
+                let usable: Vec<&Tape> = tapes.iter().filter(|t| t.in_library() && (t.is_ltfs() && t.appendable && !is_cleaning(&t.barcode) || to_format(t))).collect();
                 if usable.is_empty() {
-                    setup.tapes_note = Some(tr("No LTFS tape is in a library or drive now: new tapes are asked for."));
+                    setup.tapes_note = Some(tr("No usable tape is in a library or drive now: new tapes are asked for."));
                 }
                 let now = Time::now();
                 setup.tapes = usable
                     .iter()
                     .map(|t| backupwin::TapeChoice {
                         barcode: t.barcode.clone(),
-                        label: tape_label(t),
+                        label: if to_format(t) { format!("{}  ·  {}", tape_label(t), tr("to be formatted")) } else { tape_label(t) },
                         ticked: chosen.contains(&t.barcode.to_uppercase()),
                         sure: a.sure_of(t),
-                        overwritable: t.may_overwrite(now).is_ok(),
+                        // nothing known to be on an unformatted one: ticked by itself
+                        overwritable: !to_format(t) && t.may_overwrite(now).is_ok(),
+                        format: to_format(t),
                     })
                     .collect();
             }
@@ -1473,6 +1673,10 @@ impl LtoCatalog {
             let label = if t.sure { format!("{}  ·  {}", t.label, tr("checked since the rescan")) } else { t.label.clone() };
             fields.push(field(&format!("tape:{}", t.barcode), label, FieldKind::Check, if t.ticked { "1" } else { "" }));
         }
+        if setup.tapes.iter().any(|t| t.format) {
+            fields.push(note(tr("A ticked tape that isn't formatted is formatted when its turn comes, which erases what is on it. One found to hold LTFS files is left alone.")));
+            fields.push(field("confirm", trf("To format the ticked tapes that aren't: type {word}", &[("word", &ERASE)]), FieldKind::Text, ""));
+        }
         fields.push(note(tr(POOL_TEXT)));
         Reply::Form(Form { title: tr("Back up or archive"), ok: tr("Start"), command: "backup_do".into(), fields })
     }
@@ -1492,6 +1696,7 @@ impl LtoCatalog {
             retention_days: backupwin::retention_days(values.get("retention").map(String::as_str).unwrap_or("")).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             items: form_items(values),
             tapes: values.iter().filter(|(k, v)| k.starts_with("tape:") && !v.is_empty()).map(|(k, _)| k[5..].to_uppercase()).collect(),
+            format: values.get("confirm").is_some_and(|c| c.trim().eq_ignore_ascii_case(ERASE)),
         };
         self.run_backup(choice)
     }
@@ -1513,6 +1718,14 @@ impl LtoCatalog {
         }
         if let Some(bad) = c.tapes.iter().find(|b| !barcode_ok(b)) {
             return Err(bad_barcode(bad));
+        }
+        if !c.format {
+            let a = self.archive();
+            let cat = a.catalog.lock().unwrap();
+            let blank = |b: &String| cat.tape(b).ok().flatten().is_some_and(|t| t.in_library() && !t.is_ltfs());
+            if c.tapes.iter().any(blank) {
+                return Ok(Reply::Message(trf("The backup didn't start: {error}", &[("error", &backupwin::not_confirmed())])));
+            }
         }
         let opts = {
             let s = self.settings.lock().unwrap();
@@ -1650,6 +1863,7 @@ impl LtoCatalog {
         let ui = self.command_ui();
         let out = site.eject(&b, &|| ui.cancelled()).map_err(|e| match e {
             lto_scsi::library::LoadError::Cancelled => io_err(lto_archive::Error::Cancelled),
+            lto_scsi::library::LoadError::NoRoom { tape, drive } => io_err(lto_archive::Error::NoRoom { tape, drive }),
             lto_scsi::library::LoadError::NotInLibrary(b) => io_err(lto_archive::Error::NotInLibrary(b)),
             other => io::Error::other(other.to_string()),
         })?;
@@ -1750,7 +1964,16 @@ impl LtoCatalog {
             Err(e) => lines.push(io_err(e).to_string()),
         }
         lines.push(String::new());
-        let tapes = a.catalog.lock().unwrap().tapes().map_err(|e| io::Error::other(e.to_string()))?;
+        let (tapes, upgrade) = {
+            let cat = a.catalog.lock().unwrap();
+            let err = |e: lto_catalog::Error| io::Error::other(e.to_string());
+            (cat.tapes().map_err(err)?, cat.last_upgrade().map_err(err)?)
+        };
+        if let Some(u) = upgrade {
+            let file = self.settings.lock().unwrap().catalog_path(&self.data);
+            lines.push(upgrade_text(&file, &u));
+            lines.push(String::new());
+        }
         for t in tapes.iter().filter(|t| !is_cleaning(&t.barcode)) {
             let place = if t.in_library() { t.location.clone() } else { tr("in no library or drive") };
             let what = if t.is_ltfs() {
@@ -1825,11 +2048,15 @@ impl LtoCatalog {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, tr("A device name can't contain line breaks or other control characters.")));
         }
         let archive = open_archive(&self.data, &s).map_err(io::Error::other)?;
+        let mut said = tr("Saved. The library is opened again when it is needed.");
+        if let Some(u) = archive.catalog.lock().unwrap().upgraded() {
+            said = format!("{said}\n\n{}", upgrade_text(&s.catalog_path(&self.data), u));
+        }
         s.save(&place::settings_file(&self.data))?;
         apply_log(&self.data, &s);
         *self.settings.lock().unwrap() = s;
         *self.archive.lock().unwrap() = Arc::new(archive);
-        Ok(Reply::Message(tr("Saved. The library is opened again when it is needed.")))
+        Ok(Reply::Message(said))
     }
 }
 
@@ -1861,7 +2088,7 @@ impl FolderPlugin for LtoCatalog {
     /// The tapes the catalog is sure about (`Archive::sure_of`), green in
     /// the list of tapes.
     fn marks(&self, file: &Path, folder: &str) -> Vec<(String, ItemMark)> {
-        if !is_ours(file) || !ltfs::index::split(folder).is_empty() {
+        if !is_ours(file) || !matches!(view(folder), View::Tape { inner, .. } if inner.is_empty()) {
             return Vec::new();
         }
         let a = self.archive();
@@ -1892,14 +2119,36 @@ impl FolderPlugin for LtoCatalog {
         let a = self.archive();
         let cat = a.catalog.lock().unwrap();
         let err = |e: lto_catalog::Error| io::Error::other(e.to_string());
-        if ltfs::index::split(folder).is_empty() {
+        // an item of a tape or a job, as a panel's
+        let item = |e: lto_catalog::Entry| Item {
+            path: join_inner(folder, &to_windows(&e.name)),
+            dir: e.dir,
+            size: e.size,
+            modified: Some(e.modified.to_system()),
+            attrs: if e.dir { ATTR_DIRECTORY } else { 0 } | if e.readonly { ATTR_READONLY } else { 0 },
+            index: None,
+        };
+        let inner = match view(folder) {
+            View::Root => {
+                let top = |name: &str| Item { path: tr(name), dir: true, size: 0, modified: None, attrs: ATTR_DIRECTORY, index: None };
+                return Ok(Index { items: vec![top(BY_TAPE), top(BY_JOB)], complete: false });
+            }
+            View::Job { path, .. } => {
+                return match cat.job_children(&path).map_err(err)? {
+                    Some(children) => Ok(Index { items: children.into_iter().map(item).collect(), complete: false }),
+                    None => Err(io::Error::new(io::ErrorKind::NotFound, trf("\"{folder}\" isn't a folder.", &[("folder", &folder)]))),
+                };
+            }
+            View::Tape { inner, .. } => inner,
+        };
+        if inner.is_empty() {
             let items = cat
                 .tapes()
                 .map_err(err)?
                 .into_iter()
                 .filter(|t| !is_cleaning(&t.barcode))
                 .map(|t| Item {
-                    path: t.barcode.clone(),
+                    path: join_inner(folder, &t.barcode),
                     dir: true,
                     size: 0,
                     modified: t.updated.map(|u| u.to_system()),
@@ -1909,22 +2158,9 @@ impl FolderPlugin for LtoCatalog {
                 .collect();
             return Ok(Index { items, complete: false });
         }
-        let (barcode, path) = lto_archive::split_tape(&to_ltfs(folder));
+        let (barcode, path) = lto_archive::split_tape(&to_ltfs(&inner));
         match cat.children(&barcode, &path).map_err(err)? {
-            Some(children) => Ok(Index {
-                items: children
-                    .into_iter()
-                    .map(|e| Item {
-                        path: join_inner(folder, &to_windows(&e.name)),
-                        dir: e.dir,
-                        size: e.size,
-                        modified: Some(e.modified.to_system()),
-                        attrs: if e.dir { ATTR_DIRECTORY } else { 0 } | if e.readonly { ATTR_READONLY } else { 0 },
-                        index: None,
-                    })
-                    .collect(),
-                complete: false,
-            }),
+            Some(children) => Ok(Index { items: children.into_iter().map(item).collect(), complete: false }),
             None => {
                 let msg = match cat.tape(&barcode).map_err(err)? {
                     Some(t) if path.is_empty() && t.imported.is_some() && !t.is_ltfs() => {
@@ -1947,18 +2183,8 @@ impl FolderPlugin for LtoCatalog {
         let _job = self.job_log("copy from tapes");
         log!("copy from tapes into \"{}\": {}", out.display(), lto_scsi::log::list(items.iter().map(|i| format!("{i:?}"))));
         let a = self.archive();
-        let paths: Vec<String> = items.iter().map(|i| to_ltfs(i)).collect();
-        let mut total = 0;
-        {
-            let cat = a.catalog.lock().unwrap();
-            for p in &paths {
-                let (b, inner) = lto_archive::split_tape(p);
-                total += cat.files_under(&b, &inner).map(|v| v.iter().map(|(_, s)| s).sum::<u64>()).unwrap_or(0);
-                if inner.is_empty() {
-                    fs::create_dir_all(out.join(&b))?;
-                }
-            }
-        }
+        let copies = Self::copy_out(&a, items)?;
+        let total = copies.iter().map(|c| c.bytes).sum();
         let cancelled = AtomicBool::new(false);
         let done = Cell::new(0);
         let progress = RefCell::new(progress);
@@ -1967,7 +2193,7 @@ impl FolderPlugin for LtoCatalog {
         let poll = || report(done.get(), total);
         let mut sink =
             ToDisk { out: lto_archive::restore::ToFolder::new(out, lto_archive::restore::Overwrite::Replace)?, done: &done, total, progress: &report, cancelled: &cancelled };
-        let r = a.read(&paths, &mut sink, &JobUi::polling(self, &cancelled, &poll));
+        let r = Self::read_out(&a, &copies, &mut sink, &JobUi::polling(self, &cancelled, &poll));
         report(done.get().max(total), total.max(done.get()));
         self.show_notices();
         match &r {
@@ -1981,10 +2207,11 @@ impl FolderPlugin for LtoCatalog {
         if !self.readable(file) {
             return Err(not_ours());
         }
-        let paths: Vec<String> = items.iter().map(|i| to_ltfs(i)).collect();
+        let a = self.archive();
+        let copies = Self::copy_out(&a, items)?;
         let cancelled = AtomicBool::new(false);
         let mut s = ToSink { sink, cancelled: &cancelled };
-        let r = self.archive().read(&paths, &mut s, &JobUi::new(self, &cancelled));
+        let r = Self::read_out(&a, &copies, &mut s, &JobUi::new(self, &cancelled));
         self.show_notices();
         r.map_err(io_err)
     }
@@ -1995,10 +2222,7 @@ impl FolderPlugin for LtoCatalog {
         }
         let mut by_tape: BTreeMap<String, Vec<(PathBuf, String)>> = BTreeMap::new();
         for (disk, inner) in items {
-            let (b, p) = lto_archive::split_tape(&to_ltfs(inner));
-            if p.is_empty() {
-                return Err(refused(n_("Files can be copied only into a tape, not next to the tapes. Open a tape first.")));
-            }
+            let (b, p) = on_tape(inner, n_("Files can be copied only into a tape, not next to the tapes. Open a tape first."))?;
             by_tape.entry(b).or_default().push((disk.clone(), p));
         }
         let _job = self.job_log("copy onto tapes");
@@ -2037,10 +2261,7 @@ impl FolderPlugin for LtoCatalog {
         }
         let mut by_tape: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for i in items {
-            let (b, p) = lto_archive::split_tape(&to_ltfs(i));
-            if p.is_empty() {
-                return Err(refused(n_("Tapes can't be deleted here. To take a tape out of the catalog, use Plugins → Forget a tape….")));
-            }
+            let (b, p) = on_tape(i, n_("Tapes can't be deleted here. To take a tape out of the catalog, use Plugins → Forget a tape…."))?;
             by_tape.entry(b).or_default().push(p);
         }
         let a = self.archive();
@@ -2055,11 +2276,9 @@ impl FolderPlugin for LtoCatalog {
         if !is_ours(file) {
             return Err(not_ours());
         }
-        let (b1, p1) = lto_archive::split_tape(&to_ltfs(old));
-        let (b2, p2) = lto_archive::split_tape(&to_ltfs(new));
-        if p1.is_empty() || p2.is_empty() {
-            return Err(refused(n_("Tapes can't be renamed: a tape's name is its barcode.")));
-        }
+        let no_tape = n_("Tapes can't be renamed: a tape's name is its barcode.");
+        let (b1, p1) = on_tape(old, no_tape)?;
+        let (b2, p2) = on_tape(new, no_tape)?;
         if b1 != b2 {
             return Err(refused(n_("Items can't be moved from one tape to another by renaming; copy them instead.")));
         }
@@ -2071,10 +2290,7 @@ impl FolderPlugin for LtoCatalog {
         if !is_ours(file) {
             return Err(not_ours());
         }
-        let (b, p) = lto_archive::split_tape(&to_ltfs(inner));
-        if p.is_empty() {
-            return Err(refused(n_("Tapes can't be made as folders. Put a tape into the library and use Plugins → Format a tape….")));
-        }
+        let (b, p) = on_tape(inner, n_("Tapes can't be made as folders. Put a tape into the library and use Plugins → Format a tape…."))?;
         let cancelled = AtomicBool::new(false);
         self.archive().mkdir(&b, &p, &JobUi::new(self, &cancelled)).map_err(io_err)
     }

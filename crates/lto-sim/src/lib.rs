@@ -1309,6 +1309,40 @@ mod tests {
         assert!(matches!(lib.acquire("NOPE01L5", &|| false), Err(lto_scsi::library::LoadError::NotInLibrary(_))));
     }
 
+    /// A magazine changed while tapes were in the drives: every slot is
+    /// full, and a tape in a drive goes into the mail slot to make room.
+    /// With that full too, nothing is unloaded and the reason is said; a
+    /// slot emptied by hand is found.
+    #[test]
+    fn a_drive_is_emptied_into_the_mail_slot_when_the_slots_are_full() {
+        use lto_scsi::library::LoadError;
+        let sim = SimLibrary::new(&Config { slots: 6, ..Config::default() });
+        let lib = Library::open(&sim).unwrap();
+        drop(lib.acquire("LTO001L5", &|| false).unwrap());
+        drop(lib.acquire("LTO002L5", &|| false).unwrap());
+        for b in ["NEW001L5", "NEW002L5"] {
+            sim.put_slot(Cart::new(b, 1 << 26)).unwrap();
+        }
+        lib.refresh(false).unwrap();
+        assert!(lib.inventory().free_slot().is_none());
+        // the one used least recently goes out; from then on tapes swap
+        for b in ["NEW001L5", "NEW002L5", "LTO003L5", "LTO004L5"] {
+            drop(lib.acquire(b, &|| false).unwrap());
+            assert_eq!(lib.inventory().place(lib.inventory().find("LTO001L5").unwrap().address), "mail slot", "{b}");
+            assert_eq!(lib.refresh(false).unwrap().find(b).unwrap().kind, lto_scsi::changer::Kind::Drive);
+        }
+        // the slot left empty is filled, the mail slot still full: no room
+        while sim.put_slot(Cart::new("FILL01L5", 1 << 26)).is_ok() {}
+        lib.refresh(false).unwrap();
+        let unloads = sim.count(0x1B);
+        let e = lib.acquire("LTO005L5", &|| false).err().unwrap();
+        assert!(matches!(&e, LoadError::NoRoom { tape, .. } if tape == "LTO003L5"), "{e}");
+        assert_eq!(sim.count(0x1B), unloads, "the tape stays loaded");
+        sim.take().unwrap();
+        drop(lib.acquire("LTO005L5", &|| false).unwrap());
+        assert_eq!(sim.take().unwrap().barcode, "LTO003L5");
+    }
+
     #[test]
     fn inventory_matches_the_changer() {
         let sim = SimLibrary::new(&Config::default());

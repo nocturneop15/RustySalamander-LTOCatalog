@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ltfs::Time;
-use lto_archive::{Answer, Archive, OnTape, ReadSink, Ui};
+use lto_archive::{Answer, Archive, Fit, OnTape, ReadSink, TapesAnswer, Ui, WhyNot};
 use lto_catalog::place::{self, Settings};
 use lto_catalog::{Catalog, Tape};
 use lto_scsi::library::Devices;
@@ -312,9 +312,20 @@ fn devices(o: &Opts) -> io::Result<Box<dyn Devices>> {
     }
 }
 
-fn archive(o: &Opts) -> Result<Archive, String> {
+/// The catalog; says when it was upgraded.
+fn catalog(o: &Opts) -> Result<Catalog, String> {
     let file = o.catalog()?;
     let cat = Catalog::open(file).map_err(|e| format!("the catalog {}: {e}", file.display()))?;
+    if let Some(u) = cat.upgraded() {
+        lto_scsi::log!("the catalog was upgraded from schema {} to {}; a copy from before: {}", u.from, u.to, u.copy);
+        // not on stdout: scripts read that
+        eprintln!("The catalog was upgraded from schema {} to {}. A copy from before: {}", u.from, u.to, file.with_file_name(&u.copy).display());
+    }
+    Ok(cat)
+}
+
+fn archive(o: &Opts) -> Result<Archive, String> {
+    let cat = catalog(o)?;
     let a = Archive::new(devices(o).map_err(|e| e.to_string())?, cat, &ltfs::creator());
     a.set_read_ahead(o.read_ahead_mb.unwrap_or(place::DEFAULT_READ_AHEAD_MB) << 20);
     Ok(a)
@@ -339,6 +350,12 @@ fn confirm(o: &Opts, what: &str) -> bool {
     o.yes || ask(&format!("{what} Continue? [y/N]")).eq_ignore_ascii_case("y")
 }
 
+/// Have ERASE typed before the tapes `tapes` are formatted for a backup.
+fn confirm_erase(tapes: &str) -> bool {
+    ask(&format!("To be formatted when their turn comes, which ERASES what is on them (one found to hold LTFS files is left alone): {tapes}. Type ERASE to confirm:"))
+        .eq_ignore_ascii_case("ERASE")
+}
+
 struct Console;
 
 /// What a standalone drive holds, for people.
@@ -347,6 +364,22 @@ fn holds(h: &Holds) -> String {
         Holds::Empty => "nothing".into(),
         Holds::Tape(b) => b.clone(),
         Holds::Unknown => "a tape that can't be identified".into(),
+    }
+}
+
+/// Why a tape can't be used for a backup whose tapes are full.
+fn why_not(w: WhyNot) -> &'static str {
+    match w {
+        WhyNot::HasFiles => "it holds files that may not be erased",
+        WhyNot::Full => "it is full",
+        WhyNot::SameFolder => "it already holds this backup's folder, from another backup",
+        WhyNot::NotAppendable => "it is set not to take new files (not appendable)",
+        WhyNot::WriteProtected => "it is write-protected",
+        WhyNot::Damaged => "it is damaged",
+        WhyNot::Duplicate => "more than one cartridge carries its barcode",
+        WhyNot::Failed => "it failed in this backup",
+        WhyNot::Gone => "it is in no library or drive",
+        WhyNot::NotConfirmed => "formatting it wasn't confirmed",
     }
 }
 
@@ -371,7 +404,7 @@ impl Ui for Console {
                 size(bytes.1),
                 speed.map(|s| format!(", average {}/s", size(s))).unwrap_or_default()
             ),
-            S::NewTape => "waiting for a new tape in the mail slot".to_owned(),
+            S::NewTape => "waiting for you to choose new tapes".to_owned(),
             S::Deleting { files } => format!("deleting the files found the same on the tapes, {} of {}", files.0, files.1),
             S::Verifying { tape, files, bytes, speed } => format!(
                 "{tape}: checking, {} of {} files, {} of {}{}",
@@ -410,28 +443,53 @@ impl Ui for Console {
             _ => Answer::Retry,
         }
     }
-    fn new_tape(&self, left: u64, places: &Places, problem: Option<lto_archive::NewTapeProblem>) -> Answer {
-        match problem {
-            Some(lto_archive::NewTapeProblem::NothingNew) => println!("No new tape showed up."),
-            Some(lto_archive::NewTapeProblem::HasData(b)) => {
-                println!("Tape {b} has files on it that may not be erased, so it isn't used. Take it out (or make it overwritable: ltocat tape {b} --overwritable yes).")
-            }
-            Some(lto_archive::NewTapeProblem::Closed(b)) => println!("Tape {b} is set not to take new files (not appendable), so it isn't used. Take it out."),
-            Some(lto_archive::NewTapeProblem::NothingAfterRescan) => println!("The libraries were scanned again, but none of their tapes can take the backup."),
-            None => {}
+    fn new_tapes(&self, question: &lto_archive::NewTapes) -> TapesAnswer {
+        for (b, w) in question.refused {
+            println!("Tape {b} wasn't used: {}.", why_not(*w));
         }
-        let wher = if places.libraries.is_empty() { "into a drive".to_owned() } else { format!("into the mail slot of {}", places.libraries.join(" or ")) };
-        let rescan = if places.libraries.is_empty() { "" } else { "r to scan the libraries again after changing a magazine, " };
-        let a = ask(&format!(
-            "The tapes are full; {} is still to back up. Put a new tape {wher} (a blank one is formatted after asking), then press Enter ({rescan}q to stop):",
-            size(left)
-        ));
-        if a.eq_ignore_ascii_case("q") {
-            Answer::Cancel
-        } else if a.eq_ignore_ascii_case("r") && !places.libraries.is_empty() {
-            Answer::Rescan
-        } else {
-            Answer::Retry
+        let mut rescan = false;
+        loop {
+            let offers = match (question.look)(rescan) {
+                Ok(o) => o,
+                Err(lto_archive::Error::Cancelled) => return TapesAnswer::Stop,
+                Err(e) => {
+                    println!("The libraries and drives can't be read: {e}");
+                    lto_archive::Offers::default()
+                }
+            };
+            println!("The tapes are full; {} is still to back up. Tapes in the libraries and drives:", size(question.left));
+            for o in &offers.tapes {
+                let fit = match o.fit {
+                    Fit::Ready => format!("can be used, {} free", o.tape.remaining.map(size).unwrap_or_else(|| "?".into())),
+                    Fit::Unformatted => "not formatted, or never read: would be formatted".into(),
+                    Fit::No(w) => format!("can't be used: {}", why_not(w)),
+                };
+                println!("  {}  {}  {fit}", o.tape.barcode, o.tape.location);
+            }
+            if offers.busy {
+                println!("  (a library is still reading its tapes: more may show up)");
+            }
+            let a = ask("Barcodes of the tapes to go on with; Enter to look again (after putting tapes in), r to have the libraries scan again, q to stop:");
+            rescan = a.eq_ignore_ascii_case("r");
+            if a.eq_ignore_ascii_case("q") {
+                return TapesAnswer::Stop;
+            }
+            let tapes: Vec<String> = a.split([' ', ',', ';']).filter(|b| !b.is_empty()).map(str::to_uppercase).collect();
+            if rescan || tapes.is_empty() {
+                continue;
+            }
+            let fit = |b: &String| offers.tapes.iter().find(|o| o.tape.barcode.eq_ignore_ascii_case(b)).map_or(Fit::No(WhyNot::Gone), |o| o.fit);
+            if let Some((b, w)) = tapes.iter().find_map(|b| if let Fit::No(w) = fit(b) { Some((b, w)) } else { None }) {
+                println!("Tape {b} can't be used: {}.", why_not(w));
+                continue;
+            }
+            let blank: Vec<&str> = tapes.iter().filter(|b| fit(b) == Fit::Unformatted).map(String::as_str).collect();
+            let format = !blank.is_empty();
+            if format && !confirm_erase(&blank.join(", ")) {
+                println!("Not confirmed.");
+                continue;
+            }
+            return TapesAnswer::Use { tapes, format };
         }
     }
     fn index_damaged(&self, w: &lto_archive::IndexWarning) {
@@ -457,16 +515,6 @@ impl Ui for Console {
             Answer::Cancel
         } else {
             Answer::Retry
-        }
-    }
-    fn confirm_format(&self, barcode: &str) -> Answer {
-        let a = ask(&format!("Tape {barcode} isn't an LTFS volume. Type its barcode to format it (ERASES it) and use it, s for another tape, q to stop:"));
-        if a.eq_ignore_ascii_case(barcode) {
-            Answer::Retry
-        } else if a.eq_ignore_ascii_case("q") {
-            Answer::Cancel
-        } else {
-            Answer::Skip
         }
     }
     fn confirm_overwrite(&self, t: &Tape) -> Answer {
@@ -755,7 +803,7 @@ fn run(o: &Opts) -> Result<(), String> {
             Ok(())
         }
         "tapes" => {
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             print_tapes(&c.tapes().map_err(|e| e.to_string())?);
             Ok(())
         }
@@ -816,7 +864,7 @@ fn run(o: &Opts) -> Result<(), String> {
         }
         "ls" => {
             need(o, 1, "ls <barcode>[\\path]")?;
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             let (b, p) = lto_archive::split_tape(&o.args[1]);
             let mut list = c.children(&b, &p).map_err(|e| e.to_string())?.ok_or("no such folder in the catalog")?;
             list.sort_by(|x, y| y.dir.cmp(&x.dir).then(x.name.to_lowercase().cmp(&y.name.to_lowercase())));
@@ -828,7 +876,7 @@ fn run(o: &Opts) -> Result<(), String> {
         }
         "search" => {
             need(o, 1, "search <text>")?;
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             for (b, p, s) in c.search(&o.args[1], 1000).map_err(|e| e.to_string())? {
                 println!("{b}\\{p}  ({})", size(s));
             }
@@ -836,12 +884,12 @@ fn run(o: &Opts) -> Result<(), String> {
         }
         "note" => {
             need(o, 2, "note <barcode> <text>")?;
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             c.set_note(&o.args[1], &o.args[2..].join(" ")).map_err(|e| e.to_string())
         }
         "tape" => {
             need(o, 1, "tape <barcode>... [--appendable yes|no] [--overwritable yes|no] [--retention <days>]")?;
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             for b in &o.args[1..] {
                 let b = b.to_uppercase();
                 if b.is_empty() || b.len() > 16 || !b.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -875,7 +923,7 @@ fn run(o: &Opts) -> Result<(), String> {
         }
         "forget" => {
             need(o, 1, "forget <barcode>")?;
-            let c = Catalog::open(o.catalog()?).map_err(|e| e.to_string())?;
+            let c = catalog(o)?;
             c.forget(&o.args[1]).map_err(|e| e.to_string())
         }
         "get" => {
@@ -965,6 +1013,28 @@ fn run(o: &Opts) -> Result<(), String> {
                 incomplete("the archive wasn't started: not confirmed");
                 return Ok(());
             }
+            let a = archive(o)?;
+            // unformatted tapes among those given: always asked, also with --yes
+            let is_ltfs = |b: &String| a.catalog.lock().unwrap().tape(b).map(|t| t.is_some_and(|t| t.is_ltfs()));
+            let mut format = false;
+            let mut blank = Vec::new();
+            for b in &tapes {
+                if !is_ltfs(b).map_err(|e| e.to_string())? {
+                    blank.push(b.clone());
+                }
+            }
+            if !blank.is_empty() {
+                a.inventory(false).map_err(e)?;
+                let can = a.unformatted().map_err(e)?;
+                // one that can't be formatted: the job says why it is refused
+                let all = blank.iter().all(|b| can.iter().any(|t| t.barcode.eq_ignore_ascii_case(b)));
+                if all && !confirm_erase(&blank.join(", ")) {
+                    println!("Nothing was done.");
+                    incomplete("the backup wasn't started: formatting wasn't confirmed");
+                    return Ok(());
+                }
+                format = true;
+            }
             let opts = lto_archive::BackupOptions {
                 archive_only: o.archive_only,
                 clear_archive: !o.keep_archive,
@@ -976,8 +1046,8 @@ fn run(o: &Opts) -> Result<(), String> {
                 // a name without the date is meant to be backed up into again
                 replace: o.no_date,
                 retention_days: o.retention.unwrap_or(0),
+                format,
             };
-            let a = archive(o)?;
             let r = a.backup(&src, &set, &tapes, opts, &Console);
             print_notices(&a);
             let r = r.map_err(e)?;
@@ -996,6 +1066,9 @@ fn run(o: &Opts) -> Result<(), String> {
             println!("{}{files} of {} files ({}) backed up into \"{set}\".", if r.cancelled { "Cancelled. " } else { "" }, r.total_files, size(bytes));
             for (b, why) in &r.failed_tapes {
                 println!("tape failed, noted as damaged: {b}: {why}");
+            }
+            for (b, w) in &r.not_used {
+                println!("tape not used: {b}: {}", why_not(*w));
             }
             for t in &r.tapes {
                 println!("  {}: {} files, {}", t.barcode, t.files, size(t.bytes));
