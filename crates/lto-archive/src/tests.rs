@@ -1977,7 +1977,9 @@ fn an_erased_tape_starts_over_once_the_person_says_so() {
         let e = a.mkdir("LTO001L5", "new", no).unwrap_err();
         assert!(matches!(e, Error::Refused(_)), "{e}");
         // kept, but no longer taken as sure
-        assert_eq!(a.catalog.lock().unwrap().tape("LTO001L5").unwrap().unwrap(), Tape { confirmed: None, ..before.clone() });
+        // (`seen` is when it was looked at, to the second)
+        let now = a.catalog.lock().unwrap().tape("LTO001L5").unwrap().unwrap();
+        assert_eq!(now, Tape { confirmed: None, seen: now.seen, ..before.clone() });
     }
     // yes, when used: cleared; the tape still isn't LTFS
     let yes = StartOver(true, Mutex::default());
@@ -2545,7 +2547,7 @@ fn a_full_magazine_of_blank_tapes_is_used() {
             assert!(sim.insert(lto_sim::Cart::new("MAIL01L5", 24 * 1024 * 1024)).is_ok());
         }
         a.inventory(false).unwrap();
-        let src = backup_source("magazine", 12, 2 * 1024 * 1024);
+        let src = backup_source("full-magazine", 12, 2 * 1024 * 1024);
         let ticked = blank.map(String::from);
         let r = a.backup(&src, r"Backup M\magazine", &ticked, BackupOptions { format: true, ..Default::default() }, &NoUi).unwrap();
         assert!(r.failed_tapes.is_empty() && r.not_used.is_empty(), "{r:?}");
