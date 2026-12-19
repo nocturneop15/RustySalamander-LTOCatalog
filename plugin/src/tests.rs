@@ -961,7 +961,12 @@ fn the_catalog_is_browsed_by_tape_and_by_job() {
 /// settings as they were.
 #[test]
 fn the_catalog_is_upgraded_after_a_copy() {
+    let _log = main_log();
+    // opening an archive opens the devices, as LTOCATALOG_SIM says
+    let _env = SIM_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let (_sim, p, dir) = plugin(None);
+    // SAFETY: the tests that read the variable hold SIM_ENV
+    unsafe { std::env::set_var("LTOCATALOG_SIM", dir.join("sim.bin")) };
     let old = dir.join("old.sqlite");
     drop(Catalog::open(&old).unwrap());
     let schema = |file: &Path, v: &str| {
@@ -987,6 +992,7 @@ fn the_catalog_is_upgraded_after_a_copy() {
     let e = p.run("settings_do", &input).err().unwrap();
     assert!(e.to_string().contains("newer version of this plugin"), "{e}");
     assert_eq!(p.settings.lock().unwrap().catalog, old.display().to_string());
+    unsafe { std::env::remove_var("LTOCATALOG_SIM") };
     drop(p);
     fs::remove_dir_all(&dir).unwrap();
 }
